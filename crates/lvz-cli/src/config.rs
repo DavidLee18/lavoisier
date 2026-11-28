@@ -290,13 +290,17 @@ pub struct GatewaySection {
     /// (comma-separated) takes precedence.
     pub matrix_allowed_rooms: Option<Vec<String>>,
     /// Per-room tool permissions: `room_id` → the tool names permitted in that room. A room absent
-    /// from the map is unconstrained. Intersected with a listed member's `matrix_user_tools` entry.
+    /// from the map is unconstrained on the Matrix path. Intersected with a listed member's
+    /// `matrix_user_tools` entry. The HTTP and WebSocket gateways read this map too and fail
+    /// closed: no matching entry means no tools, and a turn without a sender is granted none.
     pub matrix_room_tools: Option<HashMap<String, Vec<String>>>,
     /// Per-member tool permissions: `user_id` → the tool names permitted to that member.
     ///
     /// When this map is non-empty, a sender absent from it is granted no tools (fail closed),
     /// including in a room with no `matrix_room_tools` entry. When it is empty or absent, members
-    /// stay unconstrained and only the room map applies. A listed member is intersected with
+    /// stay unconstrained on the Matrix path and only the room map applies. The HTTP and
+    /// WebSocket gateways read this map too: with no sender, or with no applicable entry, the
+    /// turn is granted no tools. A listed member is intersected with
     /// `matrix_room_tools` when the room is also listed. Scheduled jobs do not consult this map.
     pub matrix_user_tools: Option<HashMap<String, Vec<String>>>,
     /// The Matrix "home" room that receives the shutdown notice on SIGTERM / Ctrl-C. The

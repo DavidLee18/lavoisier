@@ -37,7 +37,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures::stream::StreamExt;
-use lvz_protocol::{AgentHandle, Event, Gateway, GatewayError, ToolImage, TurnRequest};
+use lvz_protocol::{AgentHandle, Event, Gateway, GatewayError, ToolImage, ToolPolicy, TurnRequest};
 use lvz_schedule::ScheduleRegistry;
 use lvz_tools::ToolRegistry;
 use serde::{Deserialize, Serialize};
@@ -178,14 +178,8 @@ pub struct MatrixGateway {
     /// conjunction: a turn runs only if the sender is allowed **and** the room is allowed. `None`
     /// ⇒ any room the bot is in (the default).
     allowed_rooms: Option<HashSet<String>>,
-    /// Per-room tool permissions: `room_id` → the tools permitted there. A room absent from the
-    /// map is unconstrained. See [`Self::tools_for`].
-    room_tools: HashMap<String, HashSet<String>>,
-    /// Per-member tool permissions: `user_id` → the tools permitted to them. When this map is
-    /// non-empty, a sender absent from it is granted no tools (fail closed). When it is empty,
-    /// members stay unconstrained and only [`Self::room_tools`] applies. A listed member is
-    /// combined with the room policy by intersection. See [`Self::tools_for`].
-    user_tools: HashMap<String, HashSet<String>>,
+    /// Per-room and per-member tool permissions. See [`ToolPolicy::tools_for`].
+    policy: ToolPolicy,
     /// The "home" room: the single room that receives the shutdown notice when the gateway is
     /// stopped (SIGTERM / Ctrl-C). `None` ⇒ no notice is sent.
     home_room: Option<String>,
@@ -244,8 +238,7 @@ impl MatrixGateway {
             auto_join: true,
             allowed_users: None,
             allowed_rooms: None,
-            room_tools: HashMap::new(),
-            user_tools: HashMap::new(),
+            policy: ToolPolicy::default(),
             home_room: None,
             schedule: None,
             schedule_tools: ToolRegistry::new(),
@@ -400,12 +393,9 @@ impl MatrixGateway {
     }
 
     /// Set per-room tool permissions: each `room_id` maps to the tools permitted in that room.
-    /// Rooms absent from the map are unconstrained. See `Self::tools_for`.
+    /// Rooms absent from the map are unconstrained. See [`Self::tools_for`].
     pub fn with_room_tools(mut self, map: impl IntoIterator<Item = (String, Vec<String>)>) -> Self {
-        self.room_tools = map
-            .into_iter()
-            .map(|(k, v)| (k, v.into_iter().collect()))
-            .collect();
+        self.policy = self.policy.with_room_tools(map);
         self
     }
 
@@ -414,10 +404,7 @@ impl MatrixGateway {
     /// allowlist: a sender it does not name gets no tools. Listed members are intersected with
     /// the room policy. See [`Self::tools_for`].
     pub fn with_user_tools(mut self, map: impl IntoIterator<Item = (String, Vec<String>)>) -> Self {
-        self.user_tools = map
-            .into_iter()
-            .map(|(k, v)| (k, v.into_iter().collect()))
-            .collect();
+        self.policy = self.policy.with_user_tools(map);
         self
     }
 
@@ -456,31 +443,19 @@ impl MatrixGateway {
     }
 
     /// The effective per-turn tool allowlist for a `(room, sender)`, or `None` when the turn is
-    /// unconstrained (the agent's full tool set).
+    /// unconstrained (the agent's full tool set). Delegates to [`ToolPolicy::tools_for`].
     ///
-    /// When [`Self::user_tools`] is empty, behaviour is unchanged: a room absent from
-    /// [`Self::room_tools`] yields `None`, and a listed room yields that room's set. When the
-    /// member map is non-empty and `sender` is absent from it, the result is `Some(Vec::new())`
-    /// — no tools are advertised or callable, including in a room with no room entry (fail
-    /// closed). A listed member is intersected with the room set when the room is also listed;
-    /// otherwise that member's own set is used. An empty `Some` means "no tools".
+    /// When the member map is empty, behaviour is unchanged: a room absent from the room map
+    /// yields `None`, and a listed room yields that room's set. When the member map is
+    /// non-empty and `sender` is absent from it, the result is `Some(Vec::new())` — no tools
+    /// are advertised or callable, including in a room with no room entry (fail closed). A
+    /// listed member is intersected with the room set when the room is also listed; otherwise
+    /// that member's own set is used. An empty `Some` means "no tools".
     ///
     /// Scheduled jobs do not call this. A tool job dispatches through the shared registry and a
     /// prompt job carries no member identity, so both bypass the member map.
     fn tools_for(&self, room: &str, sender: &str) -> Option<Vec<String>> {
-        // A non-empty member map is an allowlist. A sender it does not name must not inherit the
-        // room's tools or the unconstrained catalogue.
-        if !self.user_tools.is_empty() && !self.user_tools.contains_key(sender) {
-            return Some(Vec::new());
-        }
-        let room_set = self.room_tools.get(room);
-        let user_set = self.user_tools.get(sender);
-        match (room_set, user_set) {
-            (None, None) => None,
-            (Some(r), None) => Some(r.iter().cloned().collect()),
-            (None, Some(u)) => Some(u.iter().cloned().collect()),
-            (Some(r), Some(u)) => Some(r.intersection(u).cloned().collect()),
-        }
+        self.policy.tools_for(room, sender)
     }
 
     /// Construct from the environment. Required: `MATRIX_HOMESERVER`, plus **either**
@@ -2135,10 +2110,10 @@ impl MatrixGateway {
         if let Some(rooms) = &self.allowed_rooms {
             info!(rooms = rooms.len(), "acting only in allowlisted room(s)");
         }
-        if !self.room_tools.is_empty() || !self.user_tools.is_empty() {
+        if self.policy.room_count() > 0 || self.policy.member_count() > 0 {
             info!(
-                rooms = self.room_tools.len(),
-                members = self.user_tools.len(),
+                rooms = self.policy.room_count(),
+                members = self.policy.member_count(),
                 "tool permissions set"
             );
         }

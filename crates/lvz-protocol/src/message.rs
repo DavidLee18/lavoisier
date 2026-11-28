@@ -117,6 +117,23 @@ pub enum ServerTool {
     UrlContext,
 }
 
+impl ServerTool {
+    /// The name providers and the turn allowlist use for this tool.
+    ///
+    /// These are the `--server-tools` names and the wire names: `web_search`, `web_fetch`,
+    /// `code_execution`, `x_search`, `collections_search`, and `url_context`.
+    pub fn tool_name(&self) -> &'static str {
+        match self {
+            Self::WebSearch { .. } => "web_search",
+            Self::WebFetch { .. } => "web_fetch",
+            Self::CodeExecution => "code_execution",
+            Self::XSearch { .. } => "x_search",
+            Self::CollectionsSearch { .. } => "collections_search",
+            Self::UrlContext => "url_context",
+        }
+    }
+}
+
 /// An Anthropic-defined tool whose argument schema the model already knows — declared by a
 /// versioned `type` rather than a custom `input_schema`. The model invokes it as an ordinary
 /// `tool_use` (so it flows through [`Event::ToolUseStart`](crate::Event::ToolUseStart) and is

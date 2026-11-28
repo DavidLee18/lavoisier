@@ -272,6 +272,9 @@ pub struct AgentConfig {
     ///
     /// A tool the chosen provider does not declare is **refused** at negotiation rather than
     /// dropped, so asking for `x_search` on Anthropic fails loudly instead of quietly doing nothing.
+    ///
+    /// When a turn sets `allowed_tools`, only entries whose [`ServerTool::tool_name`] is in
+    /// that set are offered. `Some([])` offers none. `None` offers this whole list.
     pub server_tools: Vec<ServerTool>,
     /// **Truncation retry** (`--truncation-retry`, `[agent] truncation_retry`): when a round ends
     /// incomplete or at `max_tokens` with **no** tool call, re-ask the same round with its output
@@ -1094,6 +1097,13 @@ async fn run_loop(
                 this_tool_choice.clone(),
             );
             req.max_tokens = round_budget;
+            // Provider-hosted tools follow the same allowlist as registry tools.
+            // `None` keeps the configured set. `Some` retains only names in the set,
+            // so `Some([])` clears them. The summary round below clears them again.
+            if let Some(set) = &allowed_tools {
+                req.server_tools
+                    .retain(|tool| set.contains(tool.tool_name()));
+            }
             if live_ops_summary {
                 req.tools.clear();
                 req.server_tools.clear();
@@ -3127,9 +3137,10 @@ fn build_request(
         }
     }
     req.tools = defs;
-    // Provider-run tools are offered every turn, like the client tool defs. They are not filtered
-    // by `allowed_tools` (that gates the *agent's* registry) — a provider that does not declare one
-    // refuses the turn at negotiation instead.
+    // Configured provider-run tools. `run_loop` then applies the turn allowlist: when
+    // `allowed_tools` is `Some`, only names in that set are kept, and `Some([])` clears
+    // them. `None` leaves this copy unchanged. A provider that does not declare a tool
+    // that remains still refuses the turn at negotiation.
     req.server_tools = config.server_tools.clone();
     req.messages = history.to_vec();
     if let Some(skeleton) = repo_skeleton {
@@ -3449,6 +3460,166 @@ mod tests {
             out.push(e.expect("no agent error"));
         }
         out
+    }
+
+    struct CountTool {
+        name: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for CountTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn schema(&self) -> serde_json::Value {
+            json!({ "type": "object" })
+        }
+        async fn invoke(&self, _args: serde_json::Value) -> Result<ToolOutput, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::ok("ran"))
+        }
+    }
+
+    fn count_tool(name: &'static str, calls: Arc<AtomicUsize>) -> Arc<CountTool> {
+        Arc::new(CountTool { name, calls })
+    }
+
+    fn refusal_in(req: &ChatRequest) -> bool {
+        req.messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolResult { content, is_error: true, .. }
+                        if content.contains("not permitted in this context")
+                )
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn disallowed_tool_is_refused_before_invoke() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider =
+            ScriptedProvider::new(vec![tool_turn("c1", "counter", "{}"), end_turn("done")]);
+        let mut tools = ToolRegistry::new();
+        tools.register(count_tool("counter", calls.clone()));
+        tools.register(count_tool("read_file", Arc::new(AtomicUsize::new(0))));
+        let agent = Agent::new(provider.clone(), tools, AgentConfig::default());
+        let _events = collect(agent.run_seeded_with_tools(
+            vec![Message::user("say hello")],
+            Some(vec!["read_file".into()]),
+        ))
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a refused tool must not run"
+        );
+        let reqs = provider.requests.lock().unwrap();
+        assert!(
+            reqs.iter().any(refusal_in),
+            "expected an execution-time refusal, requests: {reqs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_allowlist_advertises_nothing_and_refuses_a_hallucinated_call() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider =
+            ScriptedProvider::new(vec![tool_turn("c1", "counter", "{}"), end_turn("done")]);
+        let mut tools = ToolRegistry::new();
+        tools.register(count_tool("counter", calls.clone()));
+        let agent = Agent::new(provider.clone(), tools, AgentConfig::default());
+        let _events = collect(
+            agent.run_seeded_with_tools(vec![Message::user("say hello")], Some(Vec::new())),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let reqs = provider.requests.lock().unwrap();
+        assert!(
+            reqs[0].tools.is_empty(),
+            "an empty allowlist must advertise no tools: {:?}",
+            reqs[0].tools
+        );
+        assert!(
+            reqs.iter().any(refusal_in),
+            "a hallucinated call must be refused: {reqs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_permitted_tool_still_runs() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider =
+            ScriptedProvider::new(vec![tool_turn("c1", "counter", "{}"), end_turn("done")]);
+        let mut tools = ToolRegistry::new();
+        tools.register(count_tool("counter", calls.clone()));
+        let agent = Agent::new(provider.clone(), tools, AgentConfig::default());
+        let _events = collect(agent.run_seeded_with_tools(
+            vec![Message::user("say hello")],
+            Some(vec!["counter".into()]),
+        ))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let reqs = provider.requests.lock().unwrap();
+        let ran = reqs.iter().any(|req| {
+            req.messages.iter().any(|message| {
+                message.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolResult { content, is_error: false, .. }
+                            if content.contains("ran")
+                    )
+                })
+            })
+        });
+        assert!(ran, "the permitted tool result should be in history");
+    }
+
+    #[tokio::test]
+    async fn server_tools_follow_the_turn_allowlist() {
+        let search = ServerTool::WebSearch {
+            max_uses: None,
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+        };
+        let configured = vec![search, ServerTool::CodeExecution];
+
+        async fn offered(configured: Vec<ServerTool>, allowed: Option<Vec<String>>) -> Vec<String> {
+            let provider = ScriptedProvider::new(vec![end_turn("ok")]);
+            let config = AgentConfig {
+                server_tools: configured,
+                ..AgentConfig::default()
+            };
+            let agent = Agent::new(provider.clone(), ToolRegistry::new(), config);
+            let _events =
+                collect(agent.run_seeded_with_tools(vec![Message::user("say hello")], allowed))
+                    .await;
+            let reqs = provider.requests.lock().unwrap();
+            assert_eq!(reqs.len(), 1, "expected a single provider request");
+            reqs[0]
+                .server_tools
+                .iter()
+                .map(ServerTool::tool_name)
+                .map(str::to_string)
+                .collect()
+        }
+
+        assert_eq!(
+            offered(configured.clone(), Some(Vec::new())).await,
+            Vec::<String>::new(),
+            "an empty allowlist removes provider-hosted tools"
+        );
+        assert_eq!(
+            offered(configured.clone(), Some(vec!["web_search".into()])).await,
+            vec!["web_search".to_string()]
+        );
+        assert_eq!(
+            offered(configured, None).await,
+            vec!["web_search".to_string(), "code_execution".to_string()],
+            "no allowlist keeps the configured server tools"
+        );
     }
 
     /// Thread-local tracing subscriber that records `lvz_agent` events as `"LEVEL target: fields"`.

@@ -35,7 +35,7 @@ use lvz_memory::SessionAgent;
 use lvz_protocol::{
     AgentHandle, BatchProvider, ChatRequest, CostWeights, Deliberator, Event, Gateway, Knobs,
     Message, Outcome, Provider, ServerTool, TaskContext, TaskTelemetry, TelemetrySink,
-    ThinkingLevel, Tuner,
+    ThinkingLevel, ToolPolicy, Tuner,
 };
 use lvz_schedule::{
     ScheduleJob, ScheduleListTool, ScheduleRegistry, ScheduleRunTool, ScheduleStatusTool,
@@ -1033,7 +1033,10 @@ async fn run(extra_tools: Vec<Arc<dyn Tool>>) -> Result<(), Box<dyn std::error::
         let mut gateways: Vec<Arc<dyn Gateway>> = Vec::new();
 
         if let Some(addr) = cli.serve.clone() {
-            let mut gw_config = GatewayConfig::default();
+            // The same room and member maps the Matrix gateway uses. Read even when
+            // `--serve-matrix` is off. An empty policy grants no tools.
+            let mut gw_config =
+                GatewayConfig::default().with_tool_policy(http_tool_policy(&config));
             if !cli.api_key.is_empty() {
                 gw_config = gw_config.with_api_keys(cli.api_key.clone());
             }
@@ -1310,6 +1313,22 @@ async fn supervise_gateways(
             | lvz_gw_matrix::SupervisorStep::Ignore => {}
         }
     }
+}
+
+/// Tool policy for the HTTP and WebSocket gateways, from
+/// `[gateway.matrix_room_tools]` and `[gateway.matrix_user_tools]`.
+///
+/// Both maps are read whether or not the Matrix gateway is running. An absent map
+/// leaves that side empty. An empty policy grants no tools on every HTTP turn.
+fn http_tool_policy(config: &Config) -> ToolPolicy {
+    let mut policy = ToolPolicy::default();
+    if let Some(rooms) = &config.gateway.matrix_room_tools {
+        policy = policy.with_room_tools(rooms.clone());
+    }
+    if let Some(members) = &config.gateway.matrix_user_tools {
+        policy = policy.with_user_tools(members.clone());
+    }
+    policy
 }
 
 /// Matrix gateway from `MATRIX_*` env, with `[gateway]` filling any lattice/identity field the
@@ -2044,6 +2063,34 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_tool_policy_reads_the_matrix_maps() {
+        let mut config = Config::default();
+        config.gateway.matrix_room_tools = Some(HashMap::from([(
+            "!ops:hs".to_string(),
+            vec!["shell".to_string(), "read_file".to_string()],
+        )]));
+        config.gateway.matrix_user_tools = Some(HashMap::from([(
+            "@admin:hs".to_string(),
+            vec!["read_file".to_string(), "write_file".to_string()],
+        )]));
+
+        let policy = http_tool_policy(&config);
+        let mut listed = policy.tools_for("!ops:hs", "@admin:hs").unwrap();
+        listed.sort();
+        assert_eq!(listed, vec!["read_file".to_string()]);
+        // Non-empty member map: an unlisted sender gets nothing, in a mapped room and outside one.
+        assert_eq!(policy.tools_for("!ops:hs", "@guest:hs"), Some(Vec::new()));
+        assert_eq!(policy.tools_for("!other:hs", "@guest:hs"), Some(Vec::new()));
+        // Neither map applies only when both are empty.
+        let empty = http_tool_policy(&Config::default());
+        assert!(empty.tools_for("!ops:hs", "@admin:hs").is_none());
+        assert_eq!(
+            empty.closed_tools_for("!ops:hs", Some("@admin:hs"), None),
+            Vec::<String>::new()
+        );
+    }
 
     #[test]
     fn the_default_filter_is_valid_and_scopes_to_our_crates() {
