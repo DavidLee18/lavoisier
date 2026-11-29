@@ -174,6 +174,14 @@ struct Cli {
     #[arg(long)]
     truncation_retry: bool,
 
+    /// **Opt-in** (--agent / --serve): when a round sent with `tool_choice=required` ends
+    /// incomplete or at `max_tokens` with no tool call, drop that prose and re-ask once for
+    /// exactly one tool call, at the same output budget. If `--truncation-retry` is also set,
+    /// that same re-ask also doubles the budget (same ceiling, at most two doubles). An `auto`
+    /// round is not retried by this flag. OFF by default (`[agent] required_tool_retry`).
+    #[arg(long)]
+    required_tool_retry: bool,
+
     /// **Accuracy lever, opt-in** (--agent mode): verify-and-fix — when finishing, if --verify-cmd
     /// fails, feed the failure back and keep fixing (bounded) instead of shipping an incomplete
     /// change. Needs --verify-cmd; trades efficiency for completeness, so it is OFF by default.
@@ -1803,6 +1811,7 @@ fn build_agent(
     // Accuracy levers stay opt-in (efficiency-by-default): only on when explicitly requested.
     config = config.with_require_edit(cli.require_edit);
     config = config.with_truncation_retry(cli.truncation_retry);
+    config = config.with_required_tool_retry(cli.required_tool_retry);
     config = config.with_verify_and_fix(cli.verify_and_fix);
     if let Some(tb) = cli.thinking_budget {
         config = config.with_forced_thinking(tb.into());

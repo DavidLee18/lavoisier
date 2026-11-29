@@ -198,6 +198,9 @@ pub struct AgentSection {
     pub require_edit: Option<bool>,
     /// Re-ask a round that ended truncated with no tool call (see `--truncation-retry`).
     pub truncation_retry: Option<bool>,
+    /// One nudge retry when a `required` round ends truncated with no tool call
+    /// (see `--required-tool-retry`).
+    pub required_tool_retry: Option<bool>,
     pub verify_and_fix: Option<bool>,
     pub verify_cmd: Option<String>,
 }
@@ -405,6 +408,7 @@ impl Config {
         // them on, so OR is the correct merge (neither can force-disable the other).
         cli.require_edit |= self.agent.require_edit.unwrap_or(false);
         cli.truncation_retry |= self.agent.truncation_retry.unwrap_or(false);
+        cli.required_tool_retry |= self.agent.required_tool_retry.unwrap_or(false);
         cli.verify_and_fix |= self.agent.verify_and_fix.unwrap_or(false);
 
         // [gateway]
@@ -536,6 +540,7 @@ mod tests {
             compact_after = 50000
             require_edit = true
             truncation_retry = true
+            required_tool_retry = true
 
             [memory]
             store = "file"
@@ -552,6 +557,7 @@ mod tests {
         assert_eq!(cfg.agent.compact_after, Some(50000));
         assert_eq!(cfg.agent.require_edit, Some(true));
         assert_eq!(cfg.agent.truncation_retry, Some(true));
+        assert_eq!(cfg.agent.required_tool_retry, Some(true));
         assert_eq!(cfg.memory.store, Some(StoreKind::File));
         assert_eq!(
             cfg.gateway.api_keys.as_deref(),
@@ -559,6 +565,33 @@ mod tests {
         );
 
         assert!(toml::from_str::<Config>("[agent]\nnonsense = 1\n").is_err());
+    }
+
+    #[test]
+    fn required_tool_retry_defaults_false_and_round_trips() {
+        use clap::Parser;
+        let absent: Config = toml::from_str("[agent]\nmax_steps = 4\n").unwrap();
+        assert_eq!(absent.agent.required_tool_retry, None);
+        let mut cli = Cli::parse_from(["lav"]);
+        absent.apply_to(&mut cli);
+        assert!(
+            !cli.required_tool_retry,
+            "a missing key leaves the flag off"
+        );
+
+        let cfg: Config = toml::from_str("[agent]\nrequired_tool_retry = true\n").unwrap();
+        assert_eq!(cfg.agent.required_tool_retry, Some(true));
+        let mut cli = Cli::parse_from(["lav"]);
+        cfg.apply_to(&mut cli);
+        assert!(cli.required_tool_retry);
+
+        let mut cli = Cli::parse_from(["lav", "--required-tool-retry"]);
+        absent.apply_to(&mut cli);
+        assert!(
+            cli.required_tool_retry,
+            "an explicit flag stays on when the file omits the key"
+        );
+        assert!(toml::from_str::<Config>("[agent]\nrequired_tool_retrie = true\n").is_err());
     }
 
     #[test]

@@ -5,6 +5,34 @@ Notable changes to Lavoisier. Older release notes are in the git history and in
 
 ## [Unreleased]
 
+## [0.18.19] — 2026-11-29
+
+### Required first round, and a nudge when that round ends with no tool call (HOLD APPLY)
+
+- The first model round of every turn that advertises at least one tool sends
+  `tool_choice=required`. Later rounds in the turn stay `tool_choice=auto`, so a prose answer
+  is still possible. A round with no advertised tools keeps today's choice: the field is
+  omitted for an empty grant, and the live-ops summary round still sends `none`. This is
+  always on. Live-ops still caps tool-capable calls at `MAX_LIVE_OPS_ROUNDS` and then
+  summarises. A re-asked truncated round does not advance that count.
+- New, off by default: `--required-tool-retry` / `[agent] required_tool_retry = true`. When a
+  round whose tool choice was `required` ends `incomplete` or at `max_tokens` with no tool
+  call, the truncated prose is dropped (never shown, not stored), one user nudge asks for
+  exactly one tool call, and the same round is asked again at the same budget with
+  `tool_choice=required`. At most once per turn (`MAX_REQUIRED_TOOL_RETRIES`).
+- Precedence with `--truncation-retry`: the nudge runs first. If truncation retry can still
+  double the budget, that double is applied on the same re-ask (one step, both effects, still
+  capped at 16384 and at most two doubles). After the nudge is spent, further truncated rounds
+  follow truncation retry alone — budget doubles, no second nudge — and then the turn fails
+  with the same `response incomplete (hit max_output_tokens) with no tool call` error. The
+  failure log adds `required_retries=`. An `auto` round is unchanged. With the flag off, a
+  truncated required round still fails on the first attempt.
+- Engines before this release refuse the key (`deny_unknown_fields`): set
+  `[agent] required_tool_retry = true` only together with an image built from this change.
+- These crate versions are **not tagged or published** by this PR.
+
+`lavoisier` 0.18.18 → 0.18.19. `lvz-agent` 0.1.17 → 0.1.18. Not tagged or published in this change.
+
 ## [0.18.18] — 2026-11-28
 
 ### R1: HTTP tool permissions
