@@ -885,6 +885,13 @@ async fn run_loop(
     session: String,
     cancel: tokio_util::sync::CancellationToken,
 ) {
+    // Install the process-wide test subscriber before any log in this function.
+    // Parallel tests otherwise race the callsite interest cache: the first thread
+    // to touch a callsite with no subscriber caches `Interest::never`, and a later
+    // `LogCapture` misses the line. One subscriber, installed once, keeps that
+    // cache stable. The buffer itself stays thread-local.
+    #[cfg(test)]
+    tests::ensure_log_capture_subscriber();
     let started = std::time::Instant::now();
     // Per-turn tool allowlist (e.g. a gateway's room/member permissions): advertise only the
     // permitted tools to the model. Enforcement is repeated at `invoke` below as defence in depth.
@@ -3506,8 +3513,9 @@ mod tests {
     use async_trait::async_trait;
     use futures::stream;
     use lvz_protocol::{Capability, Tool, ToolError, ToolOutput};
+    use std::cell::RefCell;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, Once};
 
     #[test]
     fn oversized_image_is_omitted_whole() {
@@ -3856,12 +3864,14 @@ mod tests {
         );
     }
 
-    /// Thread-local tracing subscriber that records `lvz_agent` events as `"LEVEL target: fields"`.
-    /// Used with `#[tokio::test(flavor = "current_thread")]` so the spawned loop stays on this
-    /// thread and the capture sees the logs.
-    struct LogCapture {
-        lines: Arc<Mutex<Vec<String>>>,
-    }
+    /// Records `lvz_agent` events as `"LEVEL target: fields"`.
+    ///
+    /// One process-wide subscriber is installed, and each test arms a thread-local buffer.
+    /// A fresh `set_default` per test registers another dispatcher and races the global
+    /// callsite interest cache, so parallel tests pick up or miss each other's lines.
+    /// `#[tokio::test(flavor = "current_thread")]` is still required: the agent loop is
+    /// spawned, and only that runtime polls it on this thread, where the buffer lives.
+    struct LogCapture;
 
     struct FieldDump(String);
 
@@ -3881,9 +3891,41 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static ACTIVE_LOGS: RefCell<Option<Arc<Mutex<Vec<String>>>>> = const { RefCell::new(None) };
+    }
+
+    /// Keeps this thread's buffer armed until drop, then restores whatever was armed before.
+    struct LogGuard {
+        previous: Option<Arc<Mutex<Vec<String>>>>,
+    }
+
+    impl Drop for LogGuard {
+        fn drop(&mut self) {
+            ACTIVE_LOGS.with(|slot| {
+                *slot.borrow_mut() = self.previous.take();
+            });
+        }
+    }
+
     impl tracing::Subscriber for LogCapture {
+        fn register_callsite(
+            &self,
+            metadata: &tracing::Metadata<'_>,
+        ) -> tracing::subscriber::Interest {
+            // `sometimes` re-checks `enabled` on every event, on the emitting thread.
+            // `always` and `never` are cached for the whole process, so one test's
+            // subscriber can hide or share another test's lines.
+            if metadata.target().starts_with("lvz_agent") {
+                tracing::subscriber::Interest::sometimes()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
+        }
+
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
             metadata.target().starts_with("lvz_agent")
+                && ACTIVE_LOGS.with(|slot| slot.borrow().is_some())
         }
 
         fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -3895,13 +3937,19 @@ mod tests {
         fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
+            if !event.metadata().target().starts_with("lvz_agent") {
+                return;
+            }
+            let Some(lines) = ACTIVE_LOGS.with(|slot| slot.borrow().clone()) else {
+                return;
+            };
             let mut dump = FieldDump(format!(
                 "{} {}:",
                 event.metadata().level(),
                 event.metadata().target()
             ));
             event.record(&mut dump);
-            self.lines.lock().unwrap().push(dump.0);
+            lines.lock().unwrap().push(dump.0);
         }
 
         fn enter(&self, _span: &tracing::span::Id) {}
@@ -3910,17 +3958,54 @@ mod tests {
     }
 
     impl LogCapture {
-        fn install() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<String>>>) {
-            let lines = Arc::new(Mutex::new(Vec::new()));
-            let guard = tracing::subscriber::set_default(LogCapture {
-                lines: lines.clone(),
+        fn ensure_global() {
+            static ONCE: Once = Once::new();
+            ONCE.call_once(|| {
+                tracing::subscriber::set_global_default(LogCapture)
+                    .expect("install the test log subscriber");
             });
-            (guard, lines)
         }
+
+        fn install() -> (LogGuard, Arc<Mutex<Vec<String>>>) {
+            Self::ensure_global();
+            // Heal a callsite that was first registered before this subscriber existed.
+            tracing::callsite::rebuild_interest_cache();
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let previous = ACTIVE_LOGS.with(|slot| slot.borrow_mut().replace(lines.clone()));
+            (LogGuard { previous }, lines)
+        }
+    }
+
+    /// Called at the start of `run_loop` in test builds so the subscriber exists
+    /// before any callsite in that function is registered.
+    pub(super) fn ensure_log_capture_subscriber() {
+        LogCapture::ensure_global();
     }
 
     fn joined_logs(lines: &Arc<Mutex<Vec<String>>>) -> String {
         lines.lock().unwrap().join("\n")
+    }
+
+    #[test]
+    fn log_capture_keeps_each_threads_lines() {
+        let (guard_a, logs_a) = LogCapture::install();
+        let logs_b = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let (guard_b, logs_b) = LogCapture::install();
+                tracing::info!(target: "lvz_agent", "from-b");
+                drop(guard_b);
+                logs_b
+            });
+            tracing::info!(target: "lvz_agent", "from-a");
+            handle.join().expect("capture thread")
+        });
+        drop(guard_a);
+        let dumped_a = joined_logs(&logs_a);
+        let dumped_b = joined_logs(&logs_b);
+        assert!(dumped_a.contains("from-a"), "{dumped_a}");
+        assert!(!dumped_a.contains("from-b"), "{dumped_a}");
+        assert!(dumped_b.contains("from-b"), "{dumped_b}");
+        assert!(!dumped_b.contains("from-a"), "{dumped_b}");
     }
 
     /// A provider whose stream yields one event then stalls forever (a hung/throttled connection).
