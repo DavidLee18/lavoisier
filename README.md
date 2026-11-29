@@ -371,6 +371,11 @@ them. `TARGET` is either a command to spawn (stdio transport) or an `http(s)://`
 HTTP). Tools are namespaced `<label>_<tool>` so they never shadow the built-ins. E.g.
 `--mcp-server 'fs: npx -y @modelcontextprotocol/server-filesystem .'`. Configurable via `[mcp] servers`.
 
+The first model round of a turn that offers at least one tool sends `tool_choice=required`.
+Later rounds in that turn send `auto`, so the model can still finish in prose. A round with no
+tools advertised keeps the previous choice: the field is omitted for an empty grant, and the
+live-ops summary round sends `none`.
+
 xAI has **three transports**: `--provider xai` (`/chat/completions`), `xai-grpc` (native gRPC), and
 `xai-responses` (the Responses API). Provider-run tools exist **only** on `xai-responses` — Live
 Search on `/chat/completions` has been 410 Gone since 2026-01-12. Note that `xai-responses` does not
@@ -394,7 +399,12 @@ success gate, e.g. `cargo test`) · `--tune-state <path>` (persist learned profi
 Accuracy levers (opt-in — Lavoisier is efficient by default, so these trade cost for completion and
 are **off** unless asked for): `--require-edit` (don't let an edit task finish having changed nothing)
 · `--verify-and-fix` (when finishing, if `--verify-cmd` fails, feed the failure back and keep fixing,
-bounded — best with a real test gate).
+bounded — best with a real test gate) · `--truncation-retry` (re-ask a round that ends incomplete or
+at max tokens with no tool call, doubling the output budget, at most twice and never above 16384) ·
+`--required-tool-retry` (when that round was `tool_choice=required`, drop the prose, append one nudge
+for exactly one tool call, and re-ask once at the same budget; if `--truncation-retry` is also on,
+that same re-ask also doubles the budget). `[agent]` denies unknown keys, so set
+`required_tool_retry` only on a build that knows the field.
 
 Gateway: `--api-key <KEY>` (repeatable) · `--rate-limit <N per 60s>`.
 
