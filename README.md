@@ -402,8 +402,10 @@ are **off** unless asked for): `--require-edit` (don't let an edit task finish h
 bounded — best with a real test gate) · `--truncation-retry` (re-ask a round that ends incomplete or
 at max tokens with no tool call, doubling the output budget, at most twice and never above 16384) ·
 `--required-tool-retry` (when that round was `tool_choice=required`, drop the prose, append one nudge
-for exactly one tool call, and re-ask once at the same budget; if `--truncation-retry` is also on,
-that same re-ask also doubles the budget). `[agent]` denies unknown keys, so set
+for exactly one tool call, and re-ask once at the same budget; on xAI Responses, cancel the stream
+at the first `message` item before any function call and spend that same retry immediately — the
+re-ask is not cancelled early; if `--truncation-retry` is also on, that same re-ask also doubles
+the budget). `[agent]` denies unknown keys, so set
 `required_tool_retry` only on a build that knows the field.
 
 Gateway: `--api-key <KEY>` (repeatable) · `--rate-limit <N per 60s>`.

@@ -51,6 +51,17 @@ help@crates.io.)
 Note: publishing is **public and effectively permanent** (a version can be yanked but not deleted).
 Bump only the crates whose source actually changed (and any crate that depends on a bumped crate, so its
 version requirement still resolves); leave the rest at their published version. Latest changed set
+(`v0.18.20`): **abort a required Responses round on the first message item**. `lvz-protocol`
+(0.1.11→**0.1.12** — `ChatRequest::abort_message_before_tool`, not sent on the provider wire,
+and `StopReason::MESSAGE_BEFORE_TOOL`), `lvz-xai` (0.1.4→**0.1.5** — drops the SSE body at the
+first `message` item before any `function_call` when that bit is set and `tool_choice` is
+`required`), `lvz-agent` (0.1.18→**0.1.19** — arms that bit only while
+`--required-tool-retry` still has its one retry, then re-asks on the existing nudge path) and
+`lavoisier` (0.18.19→**0.18.20**). Publish order `lvz-protocol` → `lvz-xai` and `lvz-agent` →
+`lavoisier`. The other crates stay put (`lvz-memory`'s caret on `lvz-agent` still accepts
+0.1.19, and dependents of `lvz-protocol` 0.1.11 still accept 0.1.12). Do not tag from this
+note until the draft is merged.
+Earlier changed set
 (`v0.18.19`): **required tool choice on the first round, and one nudge retry**. `lvz-agent`
 (0.1.17→**0.1.18** — first model round that offers tools sends `tool_choice=required`; later
 rounds stay `auto`; `--required-tool-retry` / `[agent] required_tool_retry` re-asks one truncated

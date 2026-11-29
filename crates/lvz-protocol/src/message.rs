@@ -212,6 +212,15 @@ pub struct ChatRequest {
     /// The model calls them as normal `tool_use` blocks; non-Anthropic providers ignore them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub builtin_tools: Vec<BuiltinTool>,
+    /// When set, the xAI Responses transport cancels the SSE body at the first `message`
+    /// output item if no `function_call` has been seen, and ends the stream with
+    /// [`StopReason::MESSAGE_BEFORE_TOOL`](crate::StopReason::MESSAGE_BEFORE_TOOL).
+    ///
+    /// Not sent on the provider wire. Default `false`: the stream runs to completion.
+    /// Callers set it for one `tool_choice=required` attempt only; the re-ask leaves it
+    /// clear so a second message is not cancelled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub abort_message_before_tool: bool,
 }
 
 impl ChatRequest {
@@ -234,6 +243,7 @@ impl ChatRequest {
             server_tools: Vec::new(),
             mcp_servers: Vec::new(),
             builtin_tools: Vec::new(),
+            abort_message_before_tool: false,
         }
     }
 
