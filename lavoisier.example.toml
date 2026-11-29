@@ -67,7 +67,10 @@
 # verify_and_fix = true
 # verify_cmd     = "cargo test --quiet"
 # truncation_retry = true       # re-ask a truncated no-tool round with a doubled budget
-# required_tool_retry = true    # one nudge when a required round ends with no tool call
+# required_tool_retry = true    # one nudge when a required round ends with no tool call.
+#                               # On xAI Responses, also cancel at the first message item
+#                               # before any function call and spend that same retry.
+#                               # The re-ask is not cancelled early.
 #                               # (same re-ask also doubles the budget if truncation_retry is on)
 
 [memory]

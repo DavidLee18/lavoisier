@@ -5,6 +5,32 @@ Notable changes to Lavoisier. Older release notes are in the git history and in
 
 ## [Unreleased]
 
+## [0.18.20] — 2026-11-29
+
+### Abort a required Responses round on the first message item (HOLD APPLY)
+
+- With `--required-tool-retry` / `[agent] required_tool_retry` already on, an xAI Responses
+  round sent with `tool_choice=required` is cancelled as soon as the stream yields a
+  `message` output item (`response.output_item.added`, or the first `output_text.delta` if
+  that frame arrives first) before any `function_call`. The SSE body is dropped. The partial
+  message is not shown and not stored. The existing one-shot nudge re-asks immediately, still
+  with `tool_choice=required`, and that re-ask counts against `MAX_REQUIRED_TOOL_RETRIES`.
+- `reasoning` items do not cancel the round. A `function_call` that arrives first is left
+  alone, including a message that follows it.
+- The re-ask is not armed. If it also starts with a message, the stream runs to completion
+  and the existing end-of-round rules apply: no second nudge, no loop. After the nudge is
+  spent, truncation retry (when that flag is also on) is unchanged.
+- No new flag. The early cancel is the same retry, moved earlier, so the default stays off
+  and a stream is not cancelled unless required-tool retry is already enabled. The arming bit
+  on the internal request is not sent on the xAI wire.
+- An `info` line records `round`, `reason=message_before_tool`, `elapsed_ms`, and
+  `output_tokens` when the provider had already reported usage. It does not include message
+  text.
+- These crate versions are **not tagged or published** by this PR.
+
+`lavoisier` 0.18.19 → 0.18.20. `lvz-protocol` 0.1.11 → 0.1.12. `lvz-xai` 0.1.4 → 0.1.5.
+`lvz-agent` 0.1.18 → 0.1.19. Not tagged or published in this change.
+
 ## [0.18.19] — 2026-11-29
 
 ### Required first round, and a nudge when that round ends with no tool call (HOLD APPLY)

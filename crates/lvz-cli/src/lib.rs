@@ -176,9 +176,12 @@ struct Cli {
 
     /// **Opt-in** (--agent / --serve): when a round sent with `tool_choice=required` ends
     /// incomplete or at `max_tokens` with no tool call, drop that prose and re-ask once for
-    /// exactly one tool call, at the same output budget. If `--truncation-retry` is also set,
-    /// that same re-ask also doubles the budget (same ceiling, at most two doubles). An `auto`
-    /// round is not retried by this flag. OFF by default (`[agent] required_tool_retry`).
+    /// exactly one tool call, at the same output budget. On the xAI Responses stream the same
+    /// flag cancels the body at the first `message` item if no function call has been seen
+    /// yet (reasoning does not cancel) and spends that one retry immediately. The re-ask is
+    /// not cancelled early. If `--truncation-retry` is also set, that same re-ask also doubles
+    /// the budget (same ceiling, at most two doubles). An `auto` round is not retried by this
+    /// flag. OFF by default (`[agent] required_tool_retry`).
     #[arg(long)]
     required_tool_retry: bool,
 

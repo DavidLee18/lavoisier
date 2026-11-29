@@ -71,6 +71,24 @@ mod tests {
         assert_eq!(back.model, "grok-4");
         assert_eq!(back.messages.len(), 1);
         assert!(matches!(back.messages[0].role, Role::User));
+        assert!(!back.abort_message_before_tool);
+        assert!(
+            !json.contains("abort_message_before_tool"),
+            "the default flag stays off the serialized request: {json}"
+        );
+    }
+
+    #[test]
+    fn abort_message_before_tool_roundtrips_only_when_set() {
+        let mut on = ChatRequest::new("grok-4");
+        on.abort_message_before_tool = true;
+        let json = serde_json::to_string(&on).expect("serialize");
+        let back: ChatRequest = serde_json::from_str(&json).expect("deserialize");
+        assert!(back.abort_message_before_tool);
+        let legacy: ChatRequest =
+            serde_json::from_str(r#"{"model":"grok-4","messages":[],"max_tokens":1024}"#)
+                .expect("old requests omit the flag");
+        assert!(!legacy.abort_message_before_tool);
     }
 
     #[test]
