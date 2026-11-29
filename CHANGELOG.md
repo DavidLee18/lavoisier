@@ -5,6 +5,33 @@ Notable changes to Lavoisier. Older release notes are in the git history and in
 
 ## [Unreleased]
 
+## [0.18.18] — 2026-11-28
+
+### R1: HTTP tool permissions
+
+- `POST /v1/turns` and every text frame on `GET /v1/ws` accept two new fields: `sender`
+  (the principal the caller attributes the turn to) and `allowed_tools` (a caller-side
+  list that can only narrow the server policy). Unknown keys are still accepted.
+- The HTTP and WebSocket gateways never run a turn with the full tool set. Every turn is
+  submitted with `allowed_tools: Some(...)`. A request without `sender` — absent, null,
+  empty, whitespace-only, or longer than 255 bytes — gets no tools. A room and member the
+  configured maps do not constrain also gets no tools.
+- The grant is the intersection of `[gateway.matrix_room_tools]` and
+  `[gateway.matrix_user_tools]` (the same maps the Matrix gateway uses, read for `--serve`
+  even when Matrix is off), then intersected again with `allowed_tools` when the caller
+  sends that list. The caller cannot widen the server policy. `[]` means no tools.
+- Provider-hosted server tools (`web_search`, `web_fetch`, `code_execution`, `x_search`,
+  `collections_search`, `url_context`) are now subject to `allowed_tools`. `Some([])`
+  removes them from the provider request. `None` (other gateways, and the agent when no
+  allowlist is set) keeps today's behaviour.
+- A client that sends no `sender` (for example an older endpoint) will therefore get no
+  tools. Matrix behaviour is unchanged: `tools_for` still returns `None` when neither map
+  applies, which means the full catalogue on that path only.
+- These crate versions are **not tagged or published** by this PR.
+
+`lavoisier` 0.18.17 → 0.18.18. `lvz-protocol` 0.1.10 → 0.1.11. `lvz-gw-http` 0.1.2 → 0.1.3.
+`lvz-gw-matrix` 0.7.6 → 0.7.7. `lvz-agent` 0.1.16 → 0.1.17. Not tagged or published in this change.
+
 ## [0.18.17] — 2026-11-28
 
 ### Truncated rounds with no tool call (HOLD APPLY)

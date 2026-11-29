@@ -22,6 +22,7 @@ mod gate;
 mod gateway;
 mod job;
 mod message;
+mod policy;
 mod provider;
 mod retry;
 mod telemetry;
@@ -42,6 +43,7 @@ pub use message::{
     BuiltinTool, ChatRequest, ContentBlock, McpServer, MediaSource, Message, OutputFormat, Role,
     ServerTool, SystemPrompt, ThinkingLevel, ToolChoice, ToolDef,
 };
+pub use policy::ToolPolicy;
 pub use provider::{
     builtin_tool_capability, negotiate, server_tool_capability, with_negotiated, Capabilities,
     Capability, Negotiated, Provider, ProviderCaps, ProviderError,

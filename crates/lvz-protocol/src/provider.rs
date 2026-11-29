@@ -246,14 +246,7 @@ pub fn builtin_tool_capability(_b: &BuiltinTool) -> Capability {
 
 /// Name a [`ServerTool`] for use in a refusal message.
 fn server_tool_name(t: &ServerTool) -> &'static str {
-    match t {
-        ServerTool::WebSearch { .. } => "web_search",
-        ServerTool::WebFetch { .. } => "web_fetch",
-        ServerTool::CodeExecution => "code_execution",
-        ServerTool::XSearch { .. } => "x_search",
-        ServerTool::CollectionsSearch { .. } => "collections_search",
-        ServerTool::UrlContext => "url_context",
-    }
+    t.tool_name()
 }
 
 /// Name a [`BuiltinTool`] for use in a refusal message.
