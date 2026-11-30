@@ -9,7 +9,9 @@ The root workspace pins at the start of this stack were `lvz-tools` 0.1.3 and `l
 
 ## [0.19.0] - 2026-11-26
 
-Versions: `lavoisier` 0.19.0, `lvz-protocol` 0.2.0, `lvz-agent` 0.2.0, `lvz-memory` 0.4.0, `lvz-tools` 0.2.0, `lvz-gw-http` 0.2.0, `lvz-schedule` 0.5.0. `lvz-xai` stays at main's 0.1.5. `lvz-gw-matrix` stays at main's 0.7.7. Not published from this change.
+Versions: `lavoisier` 0.19.0, `lvz-protocol` 0.2.0, `lvz-xai` 0.1.5, `lvz-anthropic` 0.2.0, `lvz-claude-cli` 0.3.0, `lvz-google` 0.3.0, `lvz-gw-a2a` 0.2.0, `lvz-gw-acp` 0.3.0, `lvz-gw-http` 0.2.0, `lvz-gw-slack` 0.3.0, `lvz-gw-tui` 0.2.0, `lvz-legion` 0.2.0, `lvz-mcp` 0.2.0, `lvz-tools` 0.2.0, `lvz-agent` 0.2.0, `lvz-memory` 0.4.0, `lvz-schedule` 0.5.0, `lvz-gw-cron` 0.5.0, `lvz-gw-matrix` 0.8.0, `lvz-tune` 0.3.0. Not published from this change.
+
+Published dependents whose crates.io requirements still named the pre-0.19 ranges, minor-bumped because the public API exposes a type from a bumped crate: `lvz-anthropic` 0.1.3 → 0.2.0, `lvz-claude-cli` 0.2.0 → 0.3.0, `lvz-google` 0.2.1 → 0.3.0, `lvz-gw-a2a` 0.1.1 → 0.2.0, `lvz-gw-acp` 0.2.2 → 0.3.0, `lvz-gw-slack` 0.2.2 → 0.3.0, `lvz-gw-tui` 0.1.2 → 0.2.0 (`Event::ConfirmRequired`), `lvz-legion` 0.1.5 → 0.2.0, `lvz-mcp` 0.1.1 → 0.2.0, `lvz-gw-cron` 0.4.3 → 0.5.0, `lvz-gw-matrix` 0.7.7 → 0.8.0, `lvz-tune` 0.2.0 → 0.3.0. `lvz-xai` 0.1.5 was never published. `lvz-context` 0.2.0 and `lvz-buildlog` 0.1.0 are unchanged.
 
 ### Confirm gate
 

@@ -51,11 +51,20 @@ help@crates.io.)
 Note: publishing is **public and effectively permanent** (a version can be yanked but not deleted).
 Bump only the crates whose source actually changed (and any crate that depends on a bumped crate, so its
 version requirement still resolves); leave the rest at their published version. Latest changed set
-(`v0.19.0`): **confirm gate, trace, detached jobs, cancel, async attempts**. `lavoisier` 0.18.20→**0.19.0**,
-`lvz-protocol` 0.1.12→**0.2.0**, `lvz-agent` 0.1.19→**0.2.0**, `lvz-memory` 0.3.3→**0.4.0**,
-`lvz-tools` 0.1.3→**0.2.0**, `lvz-gw-http` 0.1.3→**0.2.0**, `lvz-schedule` 0.4.3→**0.5.0**.
-`lvz-xai` stays **0.1.5** and `lvz-gw-matrix` stays **0.7.7**.
-Publish order `lvz-protocol` → `lvz-tools` → `lvz-schedule` → `lvz-gw-http` → `lvz-agent` → `lvz-memory` → `lavoisier`.
+(`v0.19.0`): **confirm gate, trace, detached jobs, cancel, async attempts**, plus a minor bump of every
+already-published crate whose public API exposes a type from a crate bumped here. In publish order:
+`lvz-protocol` 0.1.12→**0.2.0**, `lvz-xai` 0.1.4→**0.1.5** (never published), `lvz-anthropic`
+0.1.3→**0.2.0**, `lvz-claude-cli` 0.2.0→**0.3.0**, `lvz-google` 0.2.1→**0.3.0**, `lvz-gw-a2a`
+0.1.1→**0.2.0**, `lvz-gw-acp` 0.2.2→**0.3.0**, `lvz-gw-http` 0.1.3→**0.2.0**, `lvz-gw-slack`
+0.2.2→**0.3.0**, `lvz-gw-tui` 0.1.2→**0.2.0**, `lvz-legion` 0.1.5→**0.2.0**, `lvz-mcp` 0.1.1→**0.2.0**,
+`lvz-tools` 0.1.3→**0.2.0**, `lvz-agent` 0.1.19→**0.2.0**, `lvz-memory` 0.3.3→**0.4.0**, `lvz-schedule`
+0.4.3→**0.5.0**, `lvz-gw-cron` 0.4.3→**0.5.0**, `lvz-gw-matrix` 0.7.7→**0.8.0**, `lvz-tune`
+0.2.0→**0.3.0**, `lavoisier` 0.18.20→**0.19.0**. `lvz-context` stays **0.2.0** and `lvz-buildlog` stays
+**0.1.0** (neither depends on a bumped crate). Publish order (dependencies first, `lvz-xai` immediately
+after `lvz-protocol`, `lavoisier` last): `lvz-protocol` → `lvz-xai` → `lvz-anthropic` → `lvz-claude-cli`
+→ `lvz-google` → `lvz-gw-a2a` → `lvz-gw-acp` → `lvz-gw-http` → `lvz-gw-slack` → `lvz-gw-tui` →
+`lvz-legion` → `lvz-mcp` → `lvz-tools` → `lvz-agent` → `lvz-memory` → `lvz-schedule` → `lvz-gw-cron` →
+`lvz-gw-matrix` → `lvz-tune` → `lavoisier`.
 Do not publish from the draft that introduces this note.
 Earlier changed set
 (`v0.18.20`): **abort a required Responses round on the first message item**. `lvz-protocol`
