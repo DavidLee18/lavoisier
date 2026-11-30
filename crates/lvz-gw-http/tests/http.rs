@@ -1,14 +1,15 @@
 //! End-to-end gateway tests: mount the real router on an ephemeral port with a stub
 //! [`AgentHandle`], then drive it over HTTP with `reqwest`.
 
-use std::sync::Arc;
-
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt};
+use futures::SinkExt;
 use lvz_gw_http::{GatewayConfig, HttpGateway};
-use lvz_protocol::{AgentError, AgentHandle, Event, StopReason, TurnRequest, Usage};
+use lvz_protocol::{AgentError, AgentHandle, Event, StopReason, ToolPolicy, TurnRequest, Usage};
+use tokio_tungstenite::tungstenite::Message;
 
 /// An agent that echoes a fixed event stream, prefixed with the turn's input so tests can
 /// confirm the request body reached the handle.
@@ -279,4 +280,173 @@ async fn admin_recover_maps_the_hook() {
     let stale = post(0).await.unwrap();
     assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
     assert!(stale.text().await.unwrap().contains("stale_lease"));
+}
+
+/// Records every [`TurnRequest`] the gateway submits.
+struct RecordingAgent {
+    turns: Mutex<Vec<TurnRequest>>,
+}
+
+#[async_trait]
+impl AgentHandle for RecordingAgent {
+    async fn submit(
+        &self,
+        turn: TurnRequest,
+    ) -> Result<BoxStream<'static, Result<Event, AgentError>>, AgentError> {
+        let input = turn.input.clone();
+        self.turns.lock().unwrap().push(turn);
+        let events = vec![
+            Ok(Event::TextDelta(format!("echo:{input}"))),
+            Ok(Event::Done(StopReason::EndTurn)),
+        ];
+        Ok(stream::iter(events).boxed())
+    }
+}
+
+/// Room set `{read_file, shell}` intersected with a member set that contains both,
+/// so a listed sender is granted exactly the room set. An unlisted sender gets nothing.
+fn ops_policy() -> ToolPolicy {
+    ToolPolicy::default()
+        .with_room_tools([(
+            "!ops:hs".to_string(),
+            vec!["shell".to_string(), "read_file".to_string()],
+        )])
+        .with_user_tools([(
+            "@admin:hs".to_string(),
+            vec![
+                "read_file".to_string(),
+                "shell".to_string(),
+                "write_file".to_string(),
+            ],
+        )])
+}
+
+fn room_set() -> Vec<String> {
+    vec!["read_file".to_string(), "shell".to_string()]
+}
+
+#[derive(Clone, Copy)]
+enum Wire {
+    Post,
+    Ws,
+}
+
+async fn granted(
+    base: &str,
+    agent: &RecordingAgent,
+    body: serde_json::Value,
+    wire: Wire,
+) -> Option<Vec<String>> {
+    let before = agent.turns.lock().unwrap().len();
+    match wire {
+        Wire::Post => {
+            let resp = reqwest::Client::new()
+                .post(format!("{base}/v1/turns"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert!(resp.status().is_success(), "status {}", resp.status());
+            let text = resp.text().await.unwrap();
+            assert!(text.contains("echo:"), "body was: {text}");
+        }
+        Wire::Ws => {
+            let url = format!("{}/v1/ws", base.replacen("http://", "ws://", 1));
+            let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            socket
+                .send(Message::Text(serde_json::to_string(&body).unwrap().into()))
+                .await
+                .unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(2), socket.next())
+                .await
+                .expect("timed out waiting for a websocket frame")
+                .expect("socket closed")
+                .expect("websocket error");
+            assert!(
+                matches!(frame, Message::Text(_)),
+                "expected a text frame, got {frame:?}"
+            );
+        }
+    }
+    let turns = agent.turns.lock().unwrap();
+    assert_eq!(turns.len(), before + 1, "the gateway did not submit a turn");
+    turns[before].allowed_tools.clone()
+}
+
+async fn assert_policy_cases(wire: Wire) {
+    let agent = Arc::new(RecordingAgent {
+        turns: Mutex::new(Vec::new()),
+    });
+    let base = spawn_with(
+        agent.clone(),
+        GatewayConfig::default().with_tool_policy(ops_policy()),
+    )
+    .await;
+
+    // 1. A legacy body has no sender, so the turn gets no tools.
+    let legacy = serde_json::json!({ "session": "!ops:hs", "input": "hi" });
+    assert_eq!(granted(&base, &agent, legacy, wire).await, Some(Vec::new()));
+
+    // 2. A listed sender is granted exactly the policy set for that room.
+    let listed = serde_json::json!({
+        "session": "!ops:hs",
+        "input": "hi",
+        "sender": "@admin:hs"
+    });
+    assert_eq!(granted(&base, &agent, listed, wire).await, Some(room_set()));
+
+    // 3. An unlisted sender is granted nothing.
+    let guest = serde_json::json!({
+        "session": "!ops:hs",
+        "input": "hi",
+        "sender": "@guest:hs"
+    });
+    assert_eq!(granted(&base, &agent, guest, wire).await, Some(Vec::new()));
+
+    // 4. A caller list narrows and cannot widen.
+    let subset = serde_json::json!({
+        "session": "!ops:hs",
+        "input": "hi",
+        "sender": "@admin:hs",
+        "allowed_tools": ["read_file"]
+    });
+    assert_eq!(
+        granted(&base, &agent, subset, wire).await,
+        Some(vec!["read_file".to_string()])
+    );
+    let superset = serde_json::json!({
+        "session": "!ops:hs",
+        "input": "hi",
+        "sender": "@admin:hs",
+        "allowed_tools": ["read_file", "shell", "write_file", "nope"]
+    });
+    assert_eq!(
+        granted(&base, &agent, superset, wire).await,
+        Some(room_set())
+    );
+
+    // 5. A gateway with no policy configured grants nothing, even to a named sender.
+    let open_agent = Arc::new(RecordingAgent {
+        turns: Mutex::new(Vec::new()),
+    });
+    let open = spawn_with(open_agent.clone(), GatewayConfig::default()).await;
+    let named = serde_json::json!({
+        "session": "!ops:hs",
+        "input": "hi",
+        "sender": "@admin:hs"
+    });
+    assert_eq!(
+        granted(&open, &open_agent, named, wire).await,
+        Some(Vec::new())
+    );
+}
+
+#[tokio::test]
+async fn post_turn_enforces_tool_policy() {
+    assert_policy_cases(Wire::Post).await;
+}
+
+#[tokio::test]
+async fn ws_turn_enforces_tool_policy() {
+    assert_policy_cases(Wire::Ws).await;
 }

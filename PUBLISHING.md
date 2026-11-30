@@ -51,11 +51,39 @@ help@crates.io.)
 Note: publishing is **public and effectively permanent** (a version can be yanked but not deleted).
 Bump only the crates whose source actually changed (and any crate that depends on a bumped crate, so its
 version requirement still resolves); leave the rest at their published version. Latest changed set
-(`v0.19.0`): **confirm gate, trace, detached jobs, cancel, async attempts**. `lavoisier` 0.18.16→**0.19.0**,
-`lvz-protocol` 0.1.10→**0.2.0**, `lvz-agent` 0.1.15→**0.2.0**, `lvz-memory` 0.3.3→**0.4.0**,
-`lvz-tools` 0.1.3→**0.2.0**, `lvz-gw-http` 0.1.2→**0.2.0**, `lvz-schedule` 0.4.3→**0.5.0**.
+(`v0.19.0`): **confirm gate, trace, detached jobs, cancel, async attempts**. `lavoisier` 0.18.20→**0.19.0**,
+`lvz-protocol` 0.1.12→**0.2.0**, `lvz-agent` 0.1.19→**0.2.0**, `lvz-memory` 0.3.3→**0.4.0**,
+`lvz-tools` 0.1.3→**0.2.0**, `lvz-gw-http` 0.1.3→**0.2.0**, `lvz-schedule` 0.4.3→**0.5.0**.
+`lvz-xai` stays **0.1.5** and `lvz-gw-matrix` stays **0.7.7**.
 Publish order `lvz-protocol` → `lvz-tools` → `lvz-schedule` → `lvz-gw-http` → `lvz-agent` → `lvz-memory` → `lavoisier`.
 Do not publish from the draft that introduces this note.
+Earlier changed set
+(`v0.18.20`): **abort a required Responses round on the first message item**. `lvz-protocol`
+(0.1.11→**0.1.12** — `ChatRequest::abort_message_before_tool`, not sent on the provider wire,
+and `StopReason::MESSAGE_BEFORE_TOOL`), `lvz-xai` (0.1.4→**0.1.5** — drops the SSE body at the
+first `message` item before any `function_call` when that bit is set and `tool_choice` is
+`required`), `lvz-agent` (0.1.18→**0.1.19** — arms that bit only while
+`--required-tool-retry` still has its one retry, then re-asks on the existing nudge path) and
+`lavoisier` (0.18.19→**0.18.20**). Publish order `lvz-protocol` → `lvz-xai` and `lvz-agent` →
+`lavoisier`. The other crates stay put (`lvz-memory`'s caret on `lvz-agent` still accepts
+0.1.19, and dependents of `lvz-protocol` 0.1.11 still accept 0.1.12). Do not tag from this
+note until the draft is merged.
+Earlier changed set
+(`v0.18.19`): **required tool choice on the first round, and one nudge retry**. `lvz-agent`
+(0.1.17→**0.1.18** — first model round that offers tools sends `tool_choice=required`; later
+rounds stay `auto`; `--required-tool-retry` / `[agent] required_tool_retry` re-asks one truncated
+required round with a user nudge and the same budget, doubling that budget on the same re-ask
+when truncation retry is also on) and `lavoisier` (0.18.18→**0.18.19**). Publish order
+`lvz-agent` → `lavoisier`. The other crates stay put (`lvz-memory` depends on `lvz-agent` with a
+caret range that still accepts 0.1.18, so it needs no republish). Do not tag from this note
+until the draft is merged.
+Earlier changed set
+(`v0.18.17`): **truncated rounds with no tool call**. `lvz-agent` (0.1.15→**0.1.16**) and
+`lavoisier` (0.18.16→**0.18.17**). Publish order `lvz-agent` → `lavoisier`. The other crates stay
+put (`lvz-memory`'s `^0.1.15` still accepts 0.1.16, so it needs no republish). The GitHub release
+is triggered only by `git push origin v0.18.17`, after the crates publish. A macOS arm64 "not
+acquired" cancel is retried by `.github/workflows/release-retry.yml` (or can be re-run by hand).
+Raising `timeout-minutes` does not help. Do not tag from this note until the draft is merged.
 Earlier changed set
 (`v0.18.15`): **live-ops summary after the cap**. `lvz-agent` (0.1.13→**0.1.14** — after
 `MAX_LIVE_OPS_ROUNDS` the loop makes one `tool_choice=none` call with no tools and accepts

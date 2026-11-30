@@ -8,7 +8,11 @@
 //! its streaming events — which is why `tests/fixtures/xai-responses-*.sse` are the decoder's spec.
 //! **If the wire moves, re-record rather than guess.**
 //!
-//! * `response.output_text.delta` → [`Event::TextDelta`] (field `delta`)
+//! * `response.output_text.delta` → [`Event::TextDelta`] (field `delta`). When the decoder is
+//!   armed ([`RespDecoder::with_message_abort`]), the first `output_item.added` whose item type
+//!   is `message` — or the first non-empty text delta, if that arrives first — before any
+//!   `function_call` ends the stream with [`StopReason::MESSAGE_BEFORE_TOOL`] instead of
+//!   emitting the text. `reasoning` items do not arm that cancel.
 //! * `response.reasoning_summary_text.delta` → [`Event::Thinking`]. This is the reasoning
 //!   *summary*, not raw reasoning — xAI streams no raw chain of thought.
 //! * `response.output_item.added` with `item.type == "function_call"` → [`Event::ToolUseStart`],
@@ -74,9 +78,31 @@ pub(crate) struct RespDecoder {
     saw_tool_call: bool,
     /// Whether a terminal `Done` has been emitted, so exactly one is.
     done: bool,
+    /// Cancel at the first message item when no function call has been seen.
+    abort_message_before_tool: bool,
+    /// A message item, or a non-empty text delta, has already been seen.
+    saw_message: bool,
+    /// The stream was cancelled because a message arrived before any function call.
+    /// Further frames are ignored.
+    aborted: bool,
 }
 
 impl RespDecoder {
+    /// Arm cancellation on the first message item before any function call.
+    ///
+    /// Unarmed (the default), message items decode as text exactly as before.
+    pub(crate) fn with_message_abort(abort: bool) -> Self {
+        Self {
+            abort_message_before_tool: abort,
+            ..Self::default()
+        }
+    }
+
+    /// Whether [`decode_event`](Self::decode_event) has already ended the stream early.
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.aborted
+    }
+
     /// Feed a chunk of bytes, draining every complete line into `out`.
     pub(crate) fn push(&mut self, bytes: &[u8], out: &mut Sink) {
         self.buf.extend_from_slice(bytes);
@@ -84,6 +110,10 @@ impl RespDecoder {
             let line: Vec<u8> = self.buf.drain(..=pos).collect();
             let line = String::from_utf8_lossy(&line);
             self.handle_line(line.trim(), out);
+            if self.aborted {
+                self.buf.clear();
+                break;
+            }
         }
     }
 
@@ -124,6 +154,9 @@ impl RespDecoder {
 
     /// Decode one frame. Split out so tests can feed frames directly rather than through the buffer.
     pub(crate) fn decode_event(&mut self, v: &Value, out: &mut Sink) {
+        if self.aborted {
+            return;
+        }
         let Some(ty) = str_at(v, "type") else {
             out.push_back(Err(ProviderError::Decode(
                 "xai responses sse: frame has no type".into(),
@@ -132,7 +165,11 @@ impl RespDecoder {
         };
         match ty {
             "response.output_text.delta" => {
-                if let Some(d) = non_empty(str_at(v, "delta")) {
+                let delta = non_empty(str_at(v, "delta"));
+                if delta.is_some() && self.begin_message(out) {
+                    return;
+                }
+                if let Some(d) = delta {
                     out.push_back(Ok(Event::TextDelta(d.to_string())));
                 }
             }
@@ -235,6 +272,14 @@ impl RespDecoder {
     fn item_added(&mut self, v: &Value, out: &mut Sink) {
         let Some(item) = v.get("item") else { return };
         let item_ty = str_at(item, "type");
+        if item_ty == Some("message") {
+            let _ = self.begin_message(out);
+            return;
+        }
+        // Reasoning is not a message. It must not cancel a required round.
+        if item_ty == Some("reasoning") {
+            return;
+        }
         if item_ty == Some("function_call") {
             // `arguments` is empty while the call streams, and already complete when xAI returns
             // the call in one chunk. Remember the id mapping either way; emit the blob only when
@@ -306,6 +351,10 @@ impl RespDecoder {
     fn item_done(&mut self, v: &Value, out: &mut Sink) {
         let Some(item) = v.get("item") else { return };
         let item_ty = str_at(item, "type");
+        if item_ty == Some("message") {
+            let _ = self.begin_message(out);
+            return;
+        }
         if let (Some(name), Some(item_id)) =
             (item_ty.and_then(server_tool_item_name), str_at(item, "id"))
         {
@@ -329,6 +378,30 @@ impl RespDecoder {
             str_at(item, "arguments").unwrap_or(""),
             out,
         );
+    }
+
+    /// Note a message item. Returns `true` when the caller must not emit this frame's text.
+    ///
+    /// Armed, the first message before any function call ends the stream and drops every
+    /// later frame in the chunk, including a function call that arrived after the message.
+    /// A second message frame does not cancel again.
+    fn begin_message(&mut self, out: &mut Sink) -> bool {
+        if self.aborted {
+            return true;
+        }
+        if self.saw_message {
+            return false;
+        }
+        self.saw_message = true;
+        if self.abort_message_before_tool && !self.saw_tool_call {
+            self.aborted = true;
+            self.done = true;
+            out.push_back(Ok(Event::Done(StopReason::Other(
+                StopReason::MESSAGE_BEFORE_TOOL.into(),
+            ))));
+            return true;
+        }
+        false
     }
 
     fn note_function(&mut self, item_id: &str, call_id: &str, name: &str) {
