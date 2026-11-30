@@ -66,6 +66,12 @@
 # require_edit   = true
 # verify_and_fix = true
 # verify_cmd     = "cargo test --quiet"
+# truncation_retry = true       # re-ask a truncated no-tool round with a doubled budget
+# required_tool_retry = true    # one nudge when a required round ends with no tool call.
+#                               # On xAI Responses, also cancel at the first message item
+#                               # before any function call and spend that same retry.
+#                               # The re-ask is not cancelled early.
+#                               # (same re-ask also doubles the budget if truncation_retry is on)
 
 [memory]
 # fs = "local"   # or "object" on a GCS FUSE mount
@@ -171,12 +177,16 @@
 #                                                   # (env MATRIX_MEDIA_DIR / --matrix-media-dir win;
 #                                                   # unset = media messages ignored)
 # Per-room / per-member tool permissions (config-file only). A room absent from
-# matrix_room_tools is unconstrained. When matrix_user_tools is non-empty, a member absent
-# from it is granted no tools (fail closed), even in a room with no room entry. When that
-# map is empty or absent, only the room map applies. A listed member is intersected with the
-# room policy when both apply (a tool must be permitted by the room AND the member).
-# Scheduled jobs do not consult the member map. Pair with matrix_allowed_rooms/_users for a
-# deny-by-default perimeter.
+# matrix_room_tools is unconstrained on the Matrix path. When matrix_user_tools is non-empty,
+# a member absent from it is granted no tools (fail closed), even in a room with no room
+# entry. When that map is empty or absent, only the room map applies on Matrix. A listed
+# member is intersected with the room policy when both apply (a tool must be permitted by
+# the room AND the member). Scheduled jobs do not consult the member map.
+# The HTTP and WebSocket gateways (`--serve`) read these same maps, even when serve_matrix
+# is false. On that path a turn with no sender is granted no tools, and a room and member
+# the maps do not constrain is granted no tools (fail closed). A request allowed_tools list
+# can only narrow the grant. Pair with matrix_allowed_rooms/_users for a deny-by-default
+# perimeter.
 # [gateway.matrix_room_tools]
 # "!ops:hs"     = ["shell", "read_file", "write_file", "str_replace"]
 # "!general:hs" = ["read_file", "read_files", "outline_file"]   # read-only room

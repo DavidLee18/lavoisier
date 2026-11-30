@@ -37,6 +37,15 @@ pub struct CancelCommand {
 
 static RECORDS: Mutex<Vec<CancelCommand>> = Mutex::new(Vec::new());
 
+/// Serialises tests that share [`RECORDS`]. The guard is held across `.await`.
+#[cfg(test)]
+pub(crate) async fn lock_records() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
 /// The aliases named for the Korean cancel phrase. Config replaces this list when it sets one.
 pub fn default_aliases() -> Vec<CancelAlias> {
     [
@@ -259,6 +268,7 @@ mod tests {
 
     #[tokio::test]
     async fn exact_id_cancels_and_a_tool_name_does_not() {
+        let _guard = lock_records().await;
         let _ = take_cancel_records();
         jobs::global().clear_session("c1");
         reserve("c1", "server_wake", "wake1");
@@ -307,6 +317,7 @@ mod tests {
 
     #[tokio::test]
     async fn alias_cancels_one_match_and_lists_when_ambiguous() {
+        let _guard = lock_records().await;
         let _ = take_cancel_records();
         jobs::global().clear_session("c2");
         reserve("c2", "run_build", "b1");
@@ -339,6 +350,7 @@ mod tests {
 
     #[tokio::test]
     async fn unaddressed_schedule_permission_and_finished() {
+        let _guard = lock_records().await;
         let _ = take_cancel_records();
         jobs::global().clear_session("c3");
         reserve("c3", "server_wake", "wake3");
