@@ -9,6 +9,9 @@
 //! `instructions` rather than a system message, `max_output_tokens` rather than `max_tokens`, and
 //! tools declared **flat** (`{"type":"function","name":…}`) rather than nested under `"function"`.
 //! The response stream is decoded by [`responses_sse`](crate::responses_sse).
+//! When [`ChatRequest::abort_message_before_tool`] is set and `tool_choice` is `required`,
+//! the body is dropped at the first `message` item before any `function_call`. That bit is
+//! not copied into the JSON body.
 //!
 //! Note that `max_output_tokens` does **not** bound reasoning tokens — a 512-token ceiling has been
 //! observed returning 1273 output tokens. The field is sent; the provider does not honour it as a
@@ -148,9 +151,13 @@ impl ResponsesTransport {
         })
         .await?;
 
+        // Armed only when the caller asked and this round is `tool_choice=required`.
+        // The flag is not written into `body`; the xAI request stays the same shape.
+        let abort_message_before_tool = nreq.request().abort_message_before_tool
+            && matches!(nreq.request().tool_choice, Some(ToolChoice::Required));
         let state = RespState {
             body: resp.bytes_stream().boxed(),
-            decoder: RespDecoder::default(),
+            decoder: RespDecoder::with_message_abort(abort_message_before_tool),
             pending: VecDeque::new(),
             drained: false,
         };
@@ -164,7 +171,16 @@ impl ResponsesTransport {
                     return None;
                 }
                 match st.body.next().await {
-                    Some(Ok(chunk)) => st.decoder.push(&chunk, &mut st.pending),
+                    Some(Ok(chunk)) => {
+                        st.decoder.push(&chunk, &mut st.pending);
+                        if st.decoder.is_aborted() {
+                            // Replace the body before yielding the terminal event. Dropping the
+                            // reqwest byte stream aborts the HTTP request; this future is the
+                            // only owner, so no task keeps reading.
+                            st.body = stream::empty::<reqwest::Result<Bytes>>().boxed();
+                            st.drained = true;
+                        }
+                    }
                     Some(Err(e)) => {
                         st.pending
                             .push_back(Err(ProviderError::Transport(e.to_string())));
@@ -490,7 +506,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lvz_protocol::{negotiate, SystemPrompt};
+    use lvz_protocol::{negotiate, SystemPrompt, ToolChoice};
 
     fn negotiated(req: ChatRequest) -> Negotiated<XaiResponsesCaps> {
         negotiate::<XaiResponsesCaps>(req)
@@ -722,5 +738,18 @@ mod tests {
                 declared.supports(cap)
             );
         }
+    }
+
+    #[test]
+    fn message_abort_flag_is_not_sent_on_the_wire() {
+        let mut r = base();
+        r.tool_choice = Some(ToolChoice::Required);
+        r.abort_message_before_tool = true;
+        let b = build_body(&negotiated(r));
+        assert_eq!(b["tool_choice"], "required");
+        assert!(
+            b.get("abort_message_before_tool").is_none(),
+            "the flag must not change the xAI body: {b}"
+        );
     }
 }
