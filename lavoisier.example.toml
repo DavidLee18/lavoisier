@@ -74,12 +74,42 @@
 #                               # (same re-ask also doubles the budget if truncation_retry is on)
 
 [memory]
+# fs = "local"   # or "object" on a GCS FUSE mount
 # Bounds for the in-memory session store (unbounded by default):
 # max_messages = 200            # keep each session's most recent N messages
 # max_sessions = 100            # keep at most N sessions (LRU eviction)
 # Durable, file-backed store (survives restarts) instead of process-only memory:
 # store = "file"                # "memory" (default) | "file"
 # path  = "./.lavoisier/sessions"   # required when store = "file"
+
+[confirm]
+# expiry_s = 300
+# [[confirm.rule]]
+# tool = "server_broadcast"
+# when = { action = "stop" }
+# [[confirm.rule]]
+# tool = "obs_streaming"
+# when = { action = ["stop", "toggle"] }
+# [[confirm.rule]]
+# tool = "obs_macro"
+# [[confirm.rule]]
+# tool = "server_shutdown"
+# when_live = true
+
+[trace]
+# enabled = false
+# keep = 200
+
+[jobs]
+# recover_on_signal = false
+# detached = false
+# user_tools = false
+# cancel_command = false
+# --serve-jobs writes attempts under <memory path>/attempts.
+# Prefer: respond-async on POST /v1/jobs/{id} returns 202; omit it for the SSE stream.
+# [jobs.aliases]
+# "빌드" = "run_build"
+# "방송 시작" = "server_broadcast:start"
 
 [gateway]
 # serve            = "127.0.0.1:8080"

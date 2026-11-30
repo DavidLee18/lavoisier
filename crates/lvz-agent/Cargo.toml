@@ -1,6 +1,6 @@
 [package]
 name = "lvz-agent"
-version = "0.1.19"
+version = "0.2.0"
 description = "The Lavoisier reasoning loop: plan→act→observe, provider- and gateway-agnostic."
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,9 @@ lvz-context.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
+base64.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

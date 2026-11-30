@@ -6,11 +6,29 @@
 //! to its verdict **inline**, the `summarize` render, and the same `report_body`. The verdict and
 //! retry decision come from the same `record`, so `retry_in`/`gave_up` match today's policy:
 //! any failure retries (a tool's `is_error` included) while `attempt <= retry_max`.
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use lvz_protocol::{AgentHandle, ToolImage};
+use lvz_protocol::{enter_work_scope, AgentHandle, ToolImage};
 use lvz_tools::ToolRegistry;
+use tokio_util::sync::CancellationToken;
+
+static ATTEMPT_TOKENS: LazyLock<Mutex<HashMap<String, CancellationToken>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Cancel the in-flight attempt of `job`, if one is running.
+pub fn cancel_attempt(job: &str) -> bool {
+    let Some(token) = ATTEMPT_TOKENS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(job)
+    else {
+        return false;
+    };
+    token.cancel();
+    true
+}
 
 use super::{
     finish, log_verbose, now_unix, poll_pending, run_action, ActionOutcome, FireReport,
@@ -61,19 +79,33 @@ impl ScheduleRegistry {
             return None;
         }
         let started = std::time::Instant::now();
-        let outcome =
-            match tokio::time::timeout(timeout, self.drive(&job, tools, agent, &mut on_waiting))
-                .await
-            {
-                Ok(o) => o,
-                Err(_) => {
-                    let e = format!(
-                        "attempt did not finish within the jobs timeout ({}s)",
-                        timeout.as_secs()
-                    );
-                    finish(&job, agent, Err(e), Vec::new(), None, Vec::new()).await
-                }
-            };
+        let attempt_token = CancellationToken::new();
+        ATTEMPT_TOKENS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(job.id.clone(), attempt_token.clone());
+        let cancel_on_timeout = attempt_token.clone();
+        let session = job.session.clone();
+        let outcome = match tokio::time::timeout(
+            timeout,
+            enter_work_scope(
+                &session,
+                attempt_token,
+                self.drive(&job, tools, agent, &mut on_waiting),
+            ),
+        )
+        .await
+        {
+            Ok(o) => o,
+            Err(_) => {
+                cancel_on_timeout.cancel();
+                let e = format!(
+                    "attempt did not finish within the jobs timeout ({}s)",
+                    timeout.as_secs()
+                );
+                finish(&job, agent, Err(e), Vec::new(), None, Vec::new()).await
+            }
+        };
         // The caller numbers the chain; align the registry's counter so `record` numbers the
         // attempt and decides the retry exactly as the in-process scheduler would.
         if let Ok(mut guard) = self.state.write() {
@@ -87,6 +119,10 @@ impl ScheduleRegistry {
             outcome.summary.as_deref(),
             outcome.images.clone(),
         );
+        ATTEMPT_TOKENS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&job.id);
         log_verbose(&job, &outcome, &report, started.elapsed());
         let retry_in = (!report.ok && attempt <= job.retry_max).then_some(job.retry_wait);
         Some(AttemptReport {
@@ -317,5 +353,64 @@ mod tests {
             .unwrap();
         assert!(!r.ok && r.retry_in == Some(60));
         assert!(r.body.contains("did not finish within the jobs timeout"));
+    }
+
+    struct Hold(Arc<std::sync::atomic::AtomicBool>);
+    #[async_trait::async_trait]
+    impl Tool for Hold {
+        fn name(&self) -> &str {
+            "server_wake"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn invoke(&self, _args: serde_json::Value) -> Result<ToolOutput, ToolError> {
+            let token = lvz_protocol::work_scope().expect("attempt scope").cancel;
+            let flag = self.0.clone();
+            tokio::spawn(async move {
+                token.cancelled().await;
+                flag.store(true, Ordering::SeqCst);
+            });
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(ToolOutput::ok("late"))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_attempt_timeout_cancels_the_work_token() {
+        let job = ScheduleJob {
+            id: "wake".into(),
+            expr: "25 10 * * 2".into(),
+            schedule: CronSchedule::parse("25 10 * * 2").unwrap(),
+            action: Action::Tool {
+                name: "server_wake".into(),
+                args: serde_json::json!({}),
+            },
+            room: None,
+            session: "wake".into(),
+            summarize: None,
+            retry_max: 0,
+            retry_wait: 1,
+        };
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(Hold(flag.clone())));
+        let reg = ScheduleRegistry::new(vec![job]);
+        let agent: Arc<dyn AgentHandle> = Arc::new(DeadAgent);
+        let report = reg
+            .run_attempt(0, 1, &tools, &agent, Duration::from_millis(50), |_| {})
+            .await
+            .unwrap();
+        assert!(!report.ok);
+        for _ in 0..20 {
+            if flag.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "the attempt token was cancelled"
+        );
     }
 }

@@ -70,6 +70,14 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
+    /// Print the staged trace for this session and exit. Does not run a turn.
+    #[arg(long, value_name = "SESSION")]
+    trace: Option<String>,
+
+    /// How many trace records `--trace` prints. Default 20.
+    #[arg(long, default_value_t = 20)]
+    trace_last: usize,
+
     /// Which provider to use (default `xai`; overridable via `[provider]` in the config file).
     #[arg(long, value_enum, env = "LVZ_PROVIDER")]
     provider: Option<ProviderKind>,
@@ -869,6 +877,11 @@ fn build_log_filter(directives: &str) -> Option<tracing_subscriber::EnvFilter> {
     }
 }
 
+/// Register the live-broadcast probe used by `[confirm]` rules with `when_live`.
+pub fn set_live_probe(probe: Arc<dyn lvz_protocol::LiveProbe>) {
+    lvz_protocol::set_live_probe(probe);
+}
+
 /// Run the full Lavoisier CLI, registering `extra_tools` into the agent alongside the built-ins.
 /// This is the entry point for a private downstream binary that wants the entire CLI — flags,
 /// config, gateways (HTTP/Matrix/Slack/cron), E2EE, persona — but with its own tools. The stock `lav`
@@ -916,6 +929,35 @@ async fn run(extra_tools: Vec<Arc<dyn Tool>>) -> Result<(), Box<dyn std::error::
     // Install the logging collector as early as possible — right after precedence is resolved, so
     // `[log] level` counts, and before any work worth logging happens.
     init_logging(cli.log_level.as_deref(), cli.tui);
+    if let Some(session) = cli.trace.clone() {
+        let dir = config
+            .memory
+            .path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(".lavoisier"));
+        let store = lvz_agent::trace::TraceStore::open_local(dir, config.trace.keep);
+        for record in store.read(&session, cli.trace_last) {
+            println!("{record}");
+        }
+        return Ok(());
+    }
+    if config.trace.enabled {
+        let dir = config
+            .memory
+            .path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(".lavoisier"));
+        lvz_agent::trace::install(Arc::new(lvz_agent::trace::TraceStore::open_local(
+            dir,
+            config.trace.keep,
+        )));
+    }
+    if !config.confirm.rule.is_empty() {
+        lvz_agent::confirm::configure(
+            config.confirm.rules(),
+            std::time::Duration::from_secs(config.confirm.expiry_s),
+        );
+    }
     // Builder tasks push compile output here. Absent ⇒ no listener, and a build tool has nothing
     // to follow. The bind address is what gets handed to the builder as LVZ_BUILDLOG_ADDR.
     if let Ok(bind) = std::env::var("LVZ_BUILDLOG_BIND") {
@@ -1025,10 +1067,17 @@ async fn run(extra_tools: Vec<Arc<dyn Tool>>) -> Result<(), Box<dyn std::error::
             model.clone(),
             &extra_tools,
             schedule.as_ref(),
+            config.jobs.user_tools,
         );
         // Captured before `build_agent` consumes `model` — the TUI footer shows this label.
         let model_label = model.clone();
-        let agent_core = build_agent(provider, model, &cli, tools.clone(), legion, fallbacks);
+        let mut agent_core = build_agent(provider, model, &cli, tools.clone(), legion, fallbacks);
+        if config.jobs.cancel_command {
+            agent_core = agent_core.with_cancel_command(cancel_aliases(&config));
+        }
+        if config.jobs.detached {
+            agent_core = agent_core.with_detached();
+        }
         // Interactive tool-approval gate for the TUI (Claude-Code default: read-only tools run
         // unattended, mutating tools / shells ask). Built only when the TUI is active and approval
         // isn't waived; its receiver is handed to the TUI gateway below so prompts reach the user.
@@ -1039,7 +1088,16 @@ async fn run(extra_tools: Vec<Arc<dyn Tool>>) -> Result<(), Box<dyn std::error::
             (agent_core, None)
         };
         let inner = Arc::new(agent_core);
-        let agent: Arc<dyn AgentHandle> = Arc::new(SessionAgent::new(inner, store));
+        let mut session_agent = SessionAgent::new(inner, store);
+        if config.jobs.detached {
+            session_agent = session_agent.with_turn_lock();
+        }
+        let agent: Arc<dyn AgentHandle> = Arc::new(session_agent);
+        let detached_outbox = if config.jobs.detached {
+            jobs::arm_detached(&config, agent.clone())
+        } else {
+            None
+        };
 
         let mut gateways: Vec<Arc<dyn Gateway>> = Vec::new();
 
@@ -1054,17 +1112,47 @@ async fn run(extra_tools: Vec<Arc<dyn Tool>>) -> Result<(), Box<dyn std::error::
             if let Some(n) = cli.rate_limit {
                 gw_config = gw_config.with_rate_limit(n, std::time::Duration::from_secs(60));
             }
+            // Same maps the Matrix gateway uses. Always enforced on /v1/turns when configured.
+            // The jobs route is unchanged and keeps the full registry.
+            let rooms = config.gateway.matrix_room_tools.clone().unwrap_or_default();
+            let users = config.gateway.matrix_user_tools.clone().unwrap_or_default();
+            if !rooms.is_empty() || !users.is_empty() {
+                gw_config = gw_config.with_tool_maps(rooms.clone(), users.clone());
+            }
+            gw_config = gw_config.with_recover(Arc::new(jobs::LeaseHook));
+            if config.trace.enabled {
+                gw_config = gw_config.with_trace(Arc::new(jobs::TraceBridge));
+            }
+            if !config.confirm.rule.is_empty() {
+                gw_config = gw_config.with_confirm(Arc::new(jobs::ConfirmBridge::new(
+                    tools.clone(),
+                    agent.clone(),
+                    rooms.clone(),
+                    users.clone(),
+                )));
+            }
+            if let Some(outbox) = detached_outbox.clone() {
+                gw_config = gw_config.with_outbox(outbox);
+            }
             if cli.serve_jobs {
                 if let Some(schedule) = &schedule {
                     let timeout = std::time::Duration::from_secs(cli.jobs_timeout.unwrap_or(1800));
                     tracing::info!(jobs = schedule.len(), timeout_s = timeout.as_secs(),
                         "schedule served for an external clock (POST /v1/jobs/{{id}}); no local timer");
-                    gw_config = gw_config.with_jobs(Arc::new(jobs::ScheduleJobRunner::new(
-                        schedule.clone(),
-                        tools.clone(),
-                        agent.clone(),
-                        timeout,
-                    )));
+                    let attempts = config
+                        .memory
+                        .path
+                        .clone()
+                        .unwrap_or_else(|| std::path::PathBuf::from(".lavoisier"))
+                        .join("attempts");
+                    gw_config = gw_config
+                        .with_jobs(Arc::new(jobs::ScheduleJobRunner::new(
+                            schedule.clone(),
+                            tools.clone(),
+                            agent.clone(),
+                            timeout,
+                        )))
+                        .with_attempt_dir(attempts);
                 }
             }
             let auth = if cli.api_key.is_empty() {
@@ -1237,8 +1325,21 @@ async fn run(extra_tools: Vec<Arc<dyn Tool>>) -> Result<(), Box<dyn std::error::
     let mut renderer = Renderer::new();
 
     if cli.agent {
-        let tools = build_tool_registry(&cli, batch_provider, model.clone(), &extra_tools, None);
+        let tools = build_tool_registry(
+            &cli,
+            batch_provider,
+            model.clone(),
+            &extra_tools,
+            None,
+            config.jobs.user_tools,
+        );
         let mut agent = build_agent(provider, model, &cli, tools, legion, fallbacks);
+        if config.jobs.cancel_command {
+            agent = agent.with_cancel_command(cancel_aliases(&config));
+        }
+        if config.jobs.detached {
+            agent = agent.with_detached();
+        }
         if cli.telemetry {
             agent = agent.with_telemetry(Arc::new(StderrTelemetry));
         }
@@ -1726,12 +1827,28 @@ fn build_legion(
 /// also be handed to the Matrix gateway's scheduler — a scheduled `tool` job then dispatches
 /// through the identical tool instances the model uses, with no second construction to drift.
 /// [`ToolRegistry`] is a vector of `Arc`s, so the clone is cheap.
+fn cancel_aliases(config: &Config) -> Vec<lvz_agent::cancel::CancelAlias> {
+    config
+        .jobs
+        .aliases
+        .iter()
+        .map(|(phrase, spec)| {
+            let tool = spec.split_once(':').map(|(tool, _)| tool).unwrap_or(spec);
+            lvz_agent::cancel::CancelAlias {
+                phrase: phrase.clone(),
+                tool: tool.to_string(),
+            }
+        })
+        .collect()
+}
+
 fn build_tool_registry(
     cli: &Cli,
     batch_provider: Option<Arc<dyn BatchProvider>>,
     editor_model: String,
     extra_tools: &[Arc<dyn Tool>],
     schedule: Option<&Arc<ScheduleRegistry>>,
+    job_user_tools: bool,
 ) -> ToolRegistry {
     let mut registry = ToolRegistry::with_builtins();
     // `batch_edit` fan-out tool: on by default (Lavoisier is cost-first), registered whenever the
@@ -1754,6 +1871,10 @@ fn build_tool_registry(
         if !cli.serve_jobs {
             registry.register(Arc::new(ScheduleRunTool::new(schedule.clone())));
         }
+    }
+    if job_user_tools {
+        registry.register(Arc::new(lvz_agent::job_tools::JobsListTool));
+        registry.register(Arc::new(lvz_agent::job_tools::JobCancelTool));
     }
     // Caller-provided tools (e.g. a private downstream binary via `run_with`/`main_with`). Last, so
     // a downstream tool can deliberately shadow a built-in (last registration wins).
@@ -1778,7 +1899,11 @@ fn arm_jobs(config: &Config, cli: &Cli) {
     let timeout = cli
         .schedule_pending_timeout
         .unwrap_or(lvz_schedule::DEFAULT_PENDING_TIMEOUT);
-    lvz_agent::jobs::configure(store, artifact, timeout);
+    let fs: std::sync::Arc<dyn lvz_agent::durable::DurableFs> = match config.memory.fs {
+        config::FsKind::Object => std::sync::Arc::new(lvz_agent::durable::ObjectFs),
+        config::FsKind::Local => std::sync::Arc::new(lvz_agent::durable::LocalFs),
+    };
+    lvz_agent::jobs::configure_ext(store, artifact, timeout, config.jobs.recover_on_signal, fs);
 }
 
 /// Build the tool-using [`Agent`] from the CLI config. Shared by `--agent` (one-shot) and
@@ -2042,6 +2167,12 @@ impl Renderer {
                 eprintln!("[citation: {source}] {cited_text}")
             }
             Event::Notice(text) => eprintln!("\n[notice] {text}"),
+            Event::ConfirmRequired {
+                code,
+                tool,
+                expires_s,
+                ..
+            } => eprintln!("\n[confirm] {tool} {code} ({expires_s}s)"),
             Event::ToolResultImages { name, images, .. } => {
                 for img in images {
                     eprintln!(

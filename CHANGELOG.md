@@ -5,6 +5,59 @@ Notable changes to Lavoisier. Older release notes are in the git history and in
 
 ## [Unreleased]
 
+The root workspace pins at the start of this stack were `lvz-tools` 0.1.3 and `lvz-memory` 0.3.3, the versions crates.io already served. Later notes below record the 0.18.17–0.18.20 bumps on main.
+
+## [0.19.0] - 2026-11-26
+
+Versions: `lavoisier` 0.19.0, `lvz-protocol` 0.2.0, `lvz-agent` 0.2.0, `lvz-memory` 0.4.0, `lvz-tools` 0.2.0, `lvz-gw-http` 0.2.0, `lvz-schedule` 0.5.0. `lvz-xai` stays at main's 0.1.5. `lvz-gw-matrix` stays at main's 0.7.7. Not published from this change.
+
+### Confirm gate
+
+- `[confirm]` with no rules leaves tool calls unchanged. A listed rule holds a chat-origin call, stores it, and emits SSE `confirm_required`. `Origin::Schedule` is exempt.
+- `POST /v1/confirm` checks the code, room, sequence, and that the confirmer is a different member who may use the tool. On success the stored call runs and a short model turn phrases the result. If that turn fails, the raw tool output is the response.
+- `when_live` treats a missing probe and `Unknown` as live. `set_live_probe` registers the probe.
+
+### Staged trace
+
+- `[trace] enabled` defaults false. When it is on, each turn and job writes one JSON record under `<memory path>/{hex}.trace/`. The transcript file is unchanged.
+- Argument values whose keys contain `pass`, `secret`, `token`, `key`, `otp`, or `auth` are stored as `<redacted>`. Strings are capped at 512 characters. Images are stored as media type, byte length, and the first 8 hex characters of the sha256.
+- `lav --trace <session> [--trace-last N]` prints the records. `GET /v1/sessions/{session}/trace?last=N` does the same when the flag is on. The store keeps 200 records per session.
+
+### Async scheduled attempts
+
+- `POST /v1/jobs/{id}` with `Prefer: respond-async` returns `202` and `{attempt, status_url}`. `GET /v1/jobs/{id}/attempts/{key}` answers `running`, `done`, `failed`, or `lost` without holding the connection. `DELETE` cancels that attempt's work token.
+- Without the header the SSE stream is unchanged.
+- When `--serve-jobs` is on, attempts are written under `<memory path>/attempts`. A `running` row read at startup is `lost`.
+
+### Detached turns
+
+- `[jobs] detached` defaults false. When it is on, a turn returns while jobs are still running. Those jobs are children of a per-session token, so dropping the turn does not cancel them. `[jobs] user_tools` cancel still does. The session store holds one permit per session for the whole turn, so two turns cannot save over each other.
+- A finished job starts a continuation turn. If that turn fails, the raw completion text is what gets stored. `GET /v1/outbox` streams `{seq, session, kind, text, images}` and resumes from `Last-Event-ID`. `POST /v1/outbox/ack` drops one item. Files live in `outbox/{seq}.json`.
+
+### Cancel
+
+- A job row holds the cancel token the worker is given. `POST /v1/jobs/{id}` installs that token for the attempt and cancels it when the attempt times out. Direct schedule tool calls and prompt turns are `Origin::Schedule`.
+- `[jobs] user_tools` (default false) registers `jobs_list` and `job_cancel`. Cancel is limited to the caller's session. A scheduled job answers `예약 작업은 취소할 수 없습니다`. An unknown id is `JobError::Unknown`.
+- `[jobs] cancel_command` (default false) handles `<job> 취소해줘` before the model, on a chat-origin turn. `<job>` is an exact id, then a Korean alias (`빌드`, `켜기`, `부팅`, `끄기`, `종료`, `방송 시작`, `방송 중지`, `방송 종료`). A tool name does not match. Zero or several matches list the running jobs and cancel nothing. A short model turn phrases the result; if that call fails, the raw notice is the reply.
+
+### Durable jobs
+
+- The job file is version 2 and still reads version 1. A write goes to a unique temp file, is fsynced, renamed, and the parent directory is fsynced, off the job-table lock. Object mounts write the final path instead. A terminal row stays until `drain_ready` delivers it. A tool that cannot survive a restart becomes `JobError::Interrupted` with the last progress step (`unknown` when none was stored). A recovered `run_build` keeps the timeout it was accepted with.
+- `[jobs] recover_on_signal` defaults false, which keeps today's boot recovery. When it is true, `POST /v1/admin/recover` with `{lease_generation}` adopts the rows. The same generation returns `already_recovered`. A different generation returns 409 `stale_lease`. `[memory] fs` defaults to `local`.
+
+### Turn context and work errors
+
+- `TurnRequest.context` carries the gateway's trusted sender, room, event id, sequence, and raw text. `Origin` is `Chat`, `Schedule`, or `Cli`, installed as a task-local for the turn. `POST /v1/turns` accepts an optional `context` object and ignores unknown fields.
+- `JobError::Interrupted` and `JobError::Lost`, plus `WorkError` / `WorkLease`, are the typed contract for cancellable background work. Nothing calls them yet.
+
+### HTTP tool policy
+
+- `tools_for` / `effective_tools` live in `lvz-protocol` and are re-exported by `lvz-tools`. The Matrix gateway and `POST /v1/turns` call that one function. The HTTP gateway does not depend on `lvz-tools`, so it does not pull the context engine in.
+- When `[gateway.matrix_room_tools]` or `matrix_user_tools` is non-empty, `/v1/turns` always applies them. A turn with `context` gets that grant. A turn without `context` gets no tools. Empty maps leave the full registry. `POST /v1/jobs/{id}` is unchanged.
+- After merging main, `/v1/turns` follows the 0.18.18 rule: `ToolPolicy::closed_tools_for` always sets a concrete allowlist, an empty policy grants no tools, and `sender` is the principal. `context` is still attached. Matrix `tools_for` is unchanged (`None` means the full catalogue).
+
+`lvz-tools` 0.1.2 → 0.1.3. `lvz-memory` 0.3.2 → 0.3.3.
+
 ## [0.18.20] — 2026-11-29
 
 ### Abort a required Responses round on the first message item (HOLD APPLY)

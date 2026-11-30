@@ -16,6 +16,8 @@
 
 mod agent;
 mod batch;
+mod confirm;
+mod context;
 mod deliberate;
 mod event;
 mod gate;
@@ -25,12 +27,18 @@ mod message;
 mod policy;
 mod provider;
 mod retry;
+mod scope;
 mod telemetry;
 mod tool;
 mod tune;
+mod work;
 
 pub use agent::{AgentError, AgentHandle, TurnRequest};
 pub use batch::{batch_item, BatchItem, BatchProvider, BatchTask};
+pub use confirm::{
+    confirmed_call, enter_confirmed, live_probe, set_live_probe, ConfirmedCall, LiveProbe, Liveness,
+};
+pub use context::{enter_turn, origin, resolve_origin, turn_context, Origin, TurnContext};
 pub use deliberate::{DeliberateError, Deliberation, DeliberationContext, Deliberator};
 pub use event::{CostWeights, Event, StopReason, Usage};
 pub use gate::{ToolDecision, ToolGate};
@@ -43,17 +51,22 @@ pub use message::{
     BuiltinTool, ChatRequest, ContentBlock, McpServer, MediaSource, Message, OutputFormat, Role,
     ServerTool, SystemPrompt, ThinkingLevel, ToolChoice, ToolDef,
 };
-pub use policy::ToolPolicy;
+pub use policy::{effective_tools, tool_permitted, tools_for, ToolPolicy};
 pub use provider::{
     builtin_tool_capability, negotiate, server_tool_capability, with_negotiated, Capabilities,
     Capability, Negotiated, Provider, ProviderCaps, ProviderError,
 };
 pub use retry::{is_transient_status, retry_transient};
+pub use scope::{
+    enter_tool_grant, enter_work_scope, tool_grant, tool_grant_slice, work_scope, ToolGrant,
+    WorkScope,
+};
 pub use telemetry::{TaskTelemetry, TelemetrySink};
 pub use tool::{
     admit_tool_images, Pending, Tool, ToolError, ToolImage, ToolOutput, MAX_TOOL_IMAGE_BASE64,
 };
 pub use tune::{Archetype, Knobs, ModelTier, NoopTuner, Outcome, RepoProfile, TaskContext, Tuner};
+pub use work::{EcsFault, HidFault, ProgressNote, ProgressTx, WorkError, WorkLease};
 
 #[cfg(test)]
 mod tests {

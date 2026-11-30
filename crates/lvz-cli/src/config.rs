@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use lvz_agent::durable::{DurableFs, LocalFs, ObjectFs};
 use lvz_memory::{FileStore, InMemoryStore, SessionStore};
 use lvz_protocol::ServerTool;
 use serde::Deserialize;
@@ -31,6 +32,12 @@ pub struct Config {
     pub legion: LegionSection,
     pub mcp: McpSection,
     pub log: LogSection,
+    /// `[jobs]` — background-job recovery. Absent ⇒ boot recovery, today's behaviour.
+    pub jobs: JobsSection,
+    /// `[trace]` — staged history beside the transcript. Absent ⇒ off.
+    pub trace: TraceSection,
+    /// `[confirm]` — second-user gate. Absent or empty rules ⇒ off.
+    pub confirm: ConfirmSection,
     /// Where this config was read from, or `None` if no file was found.
     ///
     /// Recorded rather than logged at load time on purpose: `[log] level` lives *in* this file, so
@@ -205,6 +212,103 @@ pub struct AgentSection {
     pub verify_cmd: Option<String>,
 }
 
+fn default_trace_keep() -> usize {
+    200
+}
+
+fn default_confirm_expiry() -> u64 {
+    300
+}
+
+/// `[confirm]` — hold listed chat tool calls for a second member.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConfirmSection {
+    /// Seconds a pending row stays valid.
+    #[serde(default = "default_confirm_expiry")]
+    pub expiry_s: u64,
+    /// One entry per `[[confirm.rule]]`.
+    #[serde(default)]
+    pub rule: Vec<ConfirmRuleToml>,
+}
+
+impl Default for ConfirmSection {
+    fn default() -> Self {
+        Self {
+            expiry_s: default_confirm_expiry(),
+            rule: Vec::new(),
+        }
+    }
+}
+
+/// One `[[confirm.rule]]`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmRuleToml {
+    /// Tool name.
+    pub tool: String,
+    /// Optional `action` filter.
+    pub when: Option<ConfirmWhen>,
+    /// Gate only while the target is live.
+    #[serde(default)]
+    pub when_live: bool,
+}
+
+/// `when = { action = "stop" }` or `when = { action = ["stop", "toggle"] }`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmWhen {
+    /// Action values that trip the gate.
+    pub action: ConfirmAction,
+}
+
+/// A single action or a list.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum ConfirmAction {
+    /// One action.
+    One(String),
+    /// Several actions.
+    Many(Vec<String>),
+}
+
+impl ConfirmSection {
+    /// Rules for the agent gate.
+    pub fn rules(&self) -> Vec<lvz_agent::confirm::ConfirmRule> {
+        self.rule
+            .iter()
+            .map(|rule| lvz_agent::confirm::ConfirmRule {
+                tool: rule.tool.clone(),
+                actions: rule.when.as_ref().map(|when| match &when.action {
+                    ConfirmAction::One(action) => vec![action.clone()],
+                    ConfirmAction::Many(actions) => actions.clone(),
+                }),
+                when_live: rule.when_live,
+            })
+            .collect()
+    }
+}
+
+/// `[trace]` — staged history. Off unless `enabled` is set.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TraceSection {
+    /// Write `{hex}.trace/` records. Default false.
+    pub enabled: bool,
+    /// Records kept per session.
+    #[serde(default = "default_trace_keep")]
+    pub keep: usize,
+}
+
+impl Default for TraceSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            keep: default_trace_keep(),
+        }
+    }
+}
+
 /// `[memory]` — session-store kind and bounds.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -217,10 +321,43 @@ pub struct MemorySection {
     pub store: Option<StoreKind>,
     /// Directory for the `file` store.
     pub path: Option<PathBuf>,
+    /// `local` (default) fsyncs a temp file and renames it. `object` writes the final path
+    /// and fsyncs, for a GCS FUSE mount where rename is copy-plus-delete.
+    pub fs: FsKind,
     /// Cap each session to its most recent N messages.
     pub max_messages: Option<usize>,
     /// Keep at most N sessions (LRU eviction); in-memory store only.
     pub max_sessions: Option<usize>,
+}
+
+/// How `[memory] fs` replaces a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FsKind {
+    /// Temp file, fsync, rename, fsync the directory.
+    #[default]
+    Local,
+    /// Write the final path and fsync. For object stores mounted via FUSE.
+    Object,
+}
+
+/// `[jobs]` — recovery of in-flight background work. Every flag defaults off.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JobsSection {
+    /// When true, a turn returns while jobs are still running. Their replies go to the outbox.
+    /// Off by default, which keeps the turn waiting.
+    pub detached: bool,
+    /// When true, do not adopt persisted jobs at boot. `POST /v1/admin/recover` does it,
+    /// and only for a lease generation that is not older than one already accepted.
+    pub recover_on_signal: bool,
+    /// Register `jobs_list` and `job_cancel`. Off by default.
+    pub user_tools: bool,
+    /// Handle `<job> 취소해줘` in code, before the model. Off by default.
+    pub cancel_command: bool,
+    /// Phrase → `tool` or `tool:action`. Empty uses the built-in Korean table when the
+    /// command is on. A non-empty map replaces that table.
+    pub aliases: std::collections::HashMap<String, String>,
 }
 
 /// Which session store `[memory]` describes.
@@ -475,8 +612,14 @@ impl Config {
                     self.memory.path.clone().ok_or_else(|| {
                         "memory.store = \"file\" requires memory.path".to_string()
                     })?;
+                let fs: Arc<dyn DurableFs> = match self.memory.fs {
+                    FsKind::Object => Arc::new(ObjectFs),
+                    FsKind::Local => Arc::new(LocalFs),
+                };
                 Ok(Arc::new(
-                    FileStore::new(dir).with_max_messages(self.memory.max_messages),
+                    FileStore::new(dir)
+                        .with_max_messages(self.memory.max_messages)
+                        .with_fs(fs),
                 ))
             }
         }

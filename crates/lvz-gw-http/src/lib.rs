@@ -23,7 +23,7 @@
 
 pub mod jobs;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +34,7 @@ use async_trait::async_trait;
 use axum::{
     extract::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
-        Request, State,
+        Path, Query, Request, State,
     },
     http::{
         header::{AUTHORIZATION, CONTENT_TYPE},
@@ -50,7 +50,7 @@ use axum::{
 };
 use futures::stream::{self, BoxStream, StreamExt};
 use lvz_protocol::{
-    AgentError, AgentHandle, Event, Gateway, GatewayError, ToolPolicy, TurnRequest,
+    AgentError, AgentHandle, Event, Gateway, GatewayError, ToolPolicy, TurnContext, TurnRequest,
 };
 use serde::Deserialize;
 
@@ -70,6 +70,16 @@ pub struct GatewayConfig {
     /// Room and member tool policy for `POST /v1/turns` and `GET /v1/ws`.
     /// Empty (the default) grants no tools on every turn.
     tool_policy: ToolPolicy,
+    /// `POST /v1/admin/recover`. Absent ⇒ the route is not mounted.
+    recover: Option<Arc<dyn LeaseRecover>>,
+    /// `GET /v1/outbox` and `POST /v1/outbox/ack`. Absent ⇒ the routes are not mounted.
+    outbox: Option<Arc<dyn OutboxRead>>,
+    /// Directory of persisted job attempts. Absent ⇒ the table stays in memory.
+    attempt_dir: Option<std::path::PathBuf>,
+    /// `GET /v1/sessions/{session}/trace`. Absent ⇒ the route is not mounted.
+    trace: Option<Arc<dyn TraceRead>>,
+    /// `POST /v1/confirm`. Absent ⇒ the route is not mounted.
+    confirm: Option<Arc<dyn ConfirmExec>>,
 }
 
 impl GatewayConfig {
@@ -101,6 +111,117 @@ impl GatewayConfig {
         self.tool_policy = policy;
         self
     }
+
+    /// Replace the tool policy from the Matrix TOML maps.
+    ///
+    /// Same decision as [`Self::with_tool_policy`]. An empty pair still grants no tools.
+    /// The jobs route does not consult this policy.
+    pub fn with_tool_maps(
+        mut self,
+        rooms: HashMap<String, Vec<String>>,
+        users: HashMap<String, Vec<String>>,
+    ) -> Self {
+        self.tool_policy = ToolPolicy::default()
+            .with_room_tools(rooms)
+            .with_user_tools(users);
+        self
+    }
+
+    /// Mount `POST /v1/admin/recover` and pass each body to `hook`.
+    pub fn with_recover(mut self, hook: Arc<dyn LeaseRecover>) -> Self {
+        self.recover = Some(hook);
+        self
+    }
+
+    /// Mount the detached-result outbox.
+    pub fn with_outbox(mut self, outbox: Arc<dyn OutboxRead>) -> Self {
+        self.outbox = Some(outbox);
+        self
+    }
+
+    /// Persist job attempts under `dir`. A `running` row read at startup is `lost`.
+    pub fn with_attempt_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.attempt_dir = Some(dir);
+        self
+    }
+
+    /// Mount `GET /v1/sessions/{session}/trace`.
+    pub fn with_trace(mut self, trace: Arc<dyn TraceRead>) -> Self {
+        self.trace = Some(trace);
+        self
+    }
+
+    /// Mount `POST /v1/confirm`.
+    pub fn with_confirm(mut self, confirm: Arc<dyn ConfirmExec>) -> Self {
+        self.confirm = Some(confirm);
+        self
+    }
+}
+
+/// One outbox record the SSE handler can forward without knowing the job table.
+#[derive(Debug, Clone)]
+pub struct OutRecord {
+    /// Sequence number. Also the SSE `id`.
+    pub seq: u64,
+    /// JSON body. Includes `seq`.
+    pub body: serde_json::Value,
+}
+
+/// Read side of the detached outbox. The HTTP crate does not own the files.
+pub trait OutboxRead: Send + Sync {
+    /// Records with `seq` greater than `after`.
+    fn since(&self, after: u64) -> Vec<OutRecord>;
+    /// Drop `seq`. A second call is a no-op.
+    fn ack(&self, seq: u64);
+    /// Wakes when [`since`](Self::since) may have something new.
+    fn poke(&self) -> Arc<tokio::sync::Notify>;
+}
+
+/// Read side of the staged trace. The HTTP crate does not own the files.
+pub trait TraceRead: Send + Sync {
+    /// Newest `last` records for `session`.
+    fn read(&self, session: &str, last: usize) -> Vec<serde_json::Value>;
+}
+
+/// Body of `POST /v1/confirm`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConfirmBody {
+    /// Pending code.
+    pub code: String,
+    /// The member who reacted.
+    pub context: TurnContext,
+}
+
+/// Runs a stored call after the gate accepts the confirmer.
+#[async_trait]
+pub trait ConfirmExec: Send + Sync {
+    /// `(status, json)`. The text is present even when the outbox is off.
+    async fn confirm(&self, body: ConfirmBody) -> (u16, serde_json::Value);
+}
+
+/// Outcome of one `POST /v1/admin/recover`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoverReport {
+    /// Rows were settled.
+    Recovered {
+        /// Rows touched.
+        jobs: usize,
+    },
+    /// This generation was already adopted, or boot recovery already ran.
+    AlreadyRecovered,
+}
+
+/// Why `POST /v1/admin/recover` refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoverRefuse {
+    /// `lease_generation` is not the generation already accepted.
+    StaleLease,
+}
+
+/// Sync hook for lease-gated job recovery. The HTTP crate does not own the job table.
+pub trait LeaseRecover: Send + Sync {
+    /// Adopt persisted jobs for `lease_generation`.
+    fn recover(&self, lease_generation: u64) -> Result<RecoverReport, RecoverRefuse>;
 }
 
 /// The HTTP/WebSocket gateway. Construct with a bind address (+ optional [`GatewayConfig`]),
@@ -148,15 +269,35 @@ impl HttpGateway {
             agent,
             metrics: Arc::new(Metrics::default()),
             policy: Arc::new(config.tool_policy.clone()),
+            recover: config.recover.clone(),
+            outbox: config.outbox.clone(),
+            trace: config.trace.clone(),
+            confirm: config.confirm.clone(),
         });
+        let mount_recover = config.recover.is_some();
         let jobs = config.jobs.clone();
+        let attempt_dir = config.attempt_dir.clone();
         let guard = Arc::new(Guard::new(config));
-        let mut protected = Router::new()
+        let mut routes = Router::new()
             .route("/v1/turns", post(post_turn))
-            .route("/v1/ws", get(ws_upgrade))
-            .with_state(state.clone());
+            .route("/v1/ws", get(ws_upgrade));
+        if mount_recover {
+            routes = routes.route("/v1/admin/recover", post(post_recover));
+        }
+        if state.outbox.is_some() {
+            routes = routes
+                .route("/v1/outbox", get(get_outbox))
+                .route("/v1/outbox/ack", post(post_outbox_ack));
+        }
+        if state.trace.is_some() {
+            routes = routes.route("/v1/sessions/{session}/trace", get(get_trace));
+        }
+        if state.confirm.is_some() {
+            routes = routes.route("/v1/confirm", post(post_confirm));
+        }
+        let mut protected = routes.with_state(state.clone());
         if let Some(runner) = jobs {
-            protected = protected.merge(jobs::router(runner));
+            protected = protected.merge(jobs::router(runner, attempt_dir));
         }
         let protected = protected.route_layer(middleware::from_fn_with_state(guard, guard_request));
         Router::new()
@@ -173,6 +314,10 @@ struct AppState {
     agent: SharedAgent,
     metrics: Arc<Metrics>,
     policy: Arc<ToolPolicy>,
+    recover: Option<Arc<dyn LeaseRecover>>,
+    outbox: Option<Arc<dyn OutboxRead>>,
+    trace: Option<Arc<dyn TraceRead>>,
+    confirm: Option<Arc<dyn ConfirmExec>>,
 }
 
 #[async_trait]
@@ -448,7 +593,8 @@ impl MetricTap {
 /// `sender` is the principal the caller attributes the turn to. Absent, null, empty,
 /// whitespace-only, or longer than 255 bytes means there is no sender context, and the
 /// turn is granted no tools. `allowed_tools`, when present, can only narrow the server
-/// policy. Unknown keys are ignored so older and newer callers keep working.
+/// policy. `context` is the trusted caller identity from the Matrix endpoint. Unknown
+/// keys are ignored so older and newer callers keep working.
 #[derive(Deserialize)]
 struct TurnDto {
     #[serde(default = "default_session")]
@@ -458,10 +604,13 @@ struct TurnDto {
     sender: Option<String>,
     #[serde(default)]
     allowed_tools: Option<Vec<String>>,
+    /// Trusted caller identity. Set by the Matrix endpoint; absent for a plain CLI client.
+    #[serde(default)]
+    context: Option<TurnContext>,
 }
 
 /// Build the agent turn for `dto`. The allowlist is always `Some`: this path never
-/// asks the agent for its full tool set.
+/// asks the agent for its full tool set. A present `context` is attached unchanged.
 fn build_turn(policy: &ToolPolicy, dto: TurnDto) -> TurnRequest {
     let granted = policy.closed_tools_for(
         &dto.session,
@@ -475,7 +624,11 @@ fn build_turn(policy: &ToolPolicy, dto: TurnDto) -> TurnRequest {
         dropped,
         "HTTP turn tool grant"
     );
-    TurnRequest::new(dto.session, dto.input).with_allowed_tools(granted)
+    let mut turn = TurnRequest::new(dto.session, dto.input).with_allowed_tools(granted);
+    if let Some(ctx) = dto.context {
+        turn = turn.with_context(ctx);
+    }
+    turn
 }
 
 /// Names refused on this turn: caller-requested names that were not granted, plus policy
@@ -514,6 +667,125 @@ async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         [(CONTENT_TYPE, "text/plain; version=0.0.4")],
         state.metrics.render_prometheus(),
     )
+}
+
+#[derive(Deserialize)]
+struct RecoverDto {
+    lease_generation: u64,
+}
+
+/// `POST /v1/admin/recover` — adopt persisted jobs for one lease generation.
+async fn post_recover(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<RecoverDto>,
+) -> Response {
+    let Some(hook) = state.recover.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match hook.recover(body.lease_generation) {
+        Ok(RecoverReport::Recovered { jobs }) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"status": "recovered", "jobs": jobs})),
+        )
+            .into_response(),
+        Ok(RecoverReport::AlreadyRecovered) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"status": "already_recovered"})),
+        )
+            .into_response(),
+        Err(RecoverRefuse::StaleLease) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "stale_lease"})),
+        )
+            .into_response(),
+    }
+}
+
+fn last_event_id(headers: &HeaderMap) -> u64 {
+    headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
+/// `GET /v1/outbox` — SSE of detached replies, resuming after `Last-Event-ID`.
+#[derive(Deserialize)]
+struct TraceQuery {
+    #[serde(default)]
+    last: Option<usize>,
+}
+
+async fn post_confirm(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ConfirmBody>,
+) -> Response {
+    let Some(exec) = &state.confirm else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let (status, body) = exec.confirm(body).await;
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (code, Json(body)).into_response()
+}
+
+async fn get_trace(
+    State(state): State<Arc<AppState>>,
+    Path(session): Path<String>,
+    Query(query): Query<TraceQuery>,
+) -> Response {
+    let Some(source) = &state.trace else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Json(source.read(&session, query.last.unwrap_or(20))).into_response()
+}
+
+async fn get_outbox(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some(source) = state.outbox.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let after = last_event_id(&headers);
+    let body = futures::stream::unfold(Some((source, after)), |slot| async move {
+        let (source, mut after) = slot?;
+        loop {
+            if let Some(record) = source.since(after).into_iter().next() {
+                let id = record.seq.to_string();
+                after = record.seq;
+                let event = match SseEvent::default().id(id).json_data(record.body) {
+                    Ok(event) => event,
+                    Err(_) => SseEvent::default().comment("unencodable"),
+                };
+                return Some((Ok::<SseEvent, Infallible>(event), Some((source, after))));
+            }
+            let notify = source.poke();
+            tokio::select! {
+                _ = notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                    return Some((
+                        Ok(SseEvent::default().comment("ping")),
+                        Some((source, after)),
+                    ));
+                }
+            }
+        }
+    })
+    .boxed();
+    Sse::new(body).into_response()
+}
+
+#[derive(Deserialize)]
+struct AckDto {
+    seq: u64,
+}
+
+/// `POST /v1/outbox/ack` — drop one delivered item.
+async fn post_outbox_ack(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<AckDto>,
+) -> StatusCode {
+    if let Some(source) = &state.outbox {
+        source.ack(body.seq);
+    }
+    StatusCode::NO_CONTENT
 }
 
 /// `POST /v1/turns` — run one turn and stream its events as SSE.
@@ -599,6 +871,20 @@ async fn send_text(socket: &mut WebSocket, payload: String) -> Result<(), axum::
 /// are tagged with an `error` event name and an `{"error": …}` payload.
 fn to_sse(item: Result<Event, AgentError>) -> SseEvent {
     match item {
+        Ok(Event::ConfirmRequired {
+            code,
+            room,
+            tool,
+            expires_s,
+        }) => SseEvent::default().event("confirm_required").data(
+            serde_json::json!({
+                "code": code,
+                "room": room,
+                "tool": tool,
+                "expires_s": expires_s,
+            })
+            .to_string(),
+        ),
         Ok(event) => SseEvent::default().data(encode_event(&event)),
         Err(e) => error_sse(&e),
     }
@@ -630,6 +916,8 @@ fn error_json(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
     use lvz_protocol::{StopReason, Usage};
 
     #[test]
@@ -639,30 +927,71 @@ mod tests {
         assert_eq!(dto.input, "hi");
         assert!(dto.sender.is_none());
         assert!(dto.allowed_tools.is_none());
+        assert!(dto.context.is_none());
 
         // Older callers may send extra keys. They must still parse.
         let extra: TurnDto =
             serde_json::from_str(r#"{"input":"hi","sender":null,"note":"legacy"}"#).unwrap();
         assert!(extra.sender.is_none());
         assert!(extra.allowed_tools.is_none());
+        assert!(extra.context.is_none());
 
         let full: TurnDto = serde_json::from_str(
-            r#"{"session":"!room:server","input":"text","sender":"@user:server","allowed_tools":["read_file"]}"#,
+            r#"{"session":"!room:server","input":"text","sender":"@user:server","allowed_tools":["read_file"],"extra":1,"context":{"sender":"@a:hs","event_id":"$e","room":"!r:hs","seq":3,"origin_ts_ms":9,"raw_input":"hi","future":true}}"#,
         )
         .unwrap();
         assert_eq!(full.session, "!room:server");
         assert_eq!(full.input, "text");
         assert_eq!(full.sender.as_deref(), Some("@user:server"));
-        assert_eq!(full.allowed_tools.unwrap(), vec!["read_file".to_string()]);
+        assert_eq!(
+            full.allowed_tools.as_deref(),
+            Some(["read_file".to_string()].as_slice())
+        );
+        let ctx = full.context.as_ref().expect("context");
+        assert_eq!(ctx.sender, "@a:hs");
+        assert_eq!(ctx.room, "!r:hs");
+        assert_eq!(ctx.seq, 3);
+        assert_eq!(ctx.raw_input, "hi");
     }
 
     #[test]
-    fn build_turn_always_sets_an_allowlist() {
+    fn tool_maps_grant_the_intersection_and_an_empty_policy_grants_nothing() {
+        let rooms = HashMap::from([("!ops:hs".into(), vec!["read_file".into(), "shell".into()])]);
+        let users = HashMap::from([(
+            "@admin:hs".into(),
+            vec!["read_file".into(), "write_file".into()],
+        )]);
+        let config = GatewayConfig::default().with_tool_maps(rooms, users);
+        let listed: TurnDto = serde_json::from_str(
+            r#"{"session":"!ops:hs","input":"hi","sender":"@admin:hs","context":{"sender":"@a:hs","room":"!ops:hs"}}"#,
+        )
+        .unwrap();
+        let turn = build_turn(&config.tool_policy, listed);
+        assert_eq!(turn.allowed_tools, Some(vec!["read_file".to_string()]));
+        assert!(turn.context.is_some());
+
+        let no_sender: TurnDto =
+            serde_json::from_str(r#"{"session":"!ops:hs","input":"hi"}"#).unwrap();
+        assert_eq!(
+            build_turn(&config.tool_policy, no_sender).allowed_tools,
+            Some(Vec::new())
+        );
+
+        let open = build_turn(
+            &ToolPolicy::default(),
+            serde_json::from_str(r#"{"session":"s","input":"hi","sender":"@a:hs"}"#).unwrap(),
+        );
+        assert_eq!(open.allowed_tools, Some(Vec::new()));
+    }
+
+    #[test]
+    fn build_turn_always_sets_an_allowlist_and_keeps_context() {
         let bare: TurnDto = serde_json::from_str(r#"{"session":"!ops:hs","input":"hi"}"#).unwrap();
         let open = build_turn(&ToolPolicy::default(), bare);
         assert_eq!(open.allowed_tools, Some(Vec::new()));
         assert_eq!(open.session, "!ops:hs");
         assert_eq!(open.input, "hi");
+        assert!(open.context.is_none());
 
         let policy = ToolPolicy::default()
             .with_room_tools([("!ops:hs".into(), vec!["shell".into(), "read_file".into()])])
@@ -671,11 +1000,12 @@ mod tests {
                 vec!["read_file".into(), "write_file".into()],
             )]);
         let listed: TurnDto = serde_json::from_str(
-            r#"{"session":"!ops:hs","input":"hi","sender":"@admin:hs","allowed_tools":["read_file","shell"]}"#,
+            r#"{"session":"!ops:hs","input":"hi","sender":"@admin:hs","allowed_tools":["read_file","shell"],"context":{"sender":"@a:hs","event_id":"$e","room":"!r:hs","seq":3,"origin_ts_ms":9,"raw_input":"hi"}}"#,
         )
         .unwrap();
         let turn = build_turn(&policy, listed);
         assert_eq!(turn.allowed_tools, Some(vec!["read_file".to_string()]));
+        assert_eq!(turn.context.as_ref().expect("context").sender, "@a:hs");
 
         let blank: TurnDto = serde_json::from_str(
             r#"{"session":"!ops:hs","input":"hi","sender":"  ","allowed_tools":["read_file"]}"#,

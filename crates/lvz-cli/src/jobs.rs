@@ -93,6 +93,255 @@ impl JobRunner for ScheduleJobRunner {
             images: r.images.len(),
         })
     }
+
+    async fn cancel(&self, job: &str, _key: &str) {
+        lvz_schedule::cancel_attempt(job);
+    }
+}
+
+/// `POST /v1/admin/recover` → the process job table.
+pub(crate) struct LeaseHook;
+
+/// `GET /v1/sessions/{session}/trace` over the installed trace store.
+pub(crate) struct TraceBridge;
+
+impl lvz_gw_http::TraceRead for TraceBridge {
+    fn read(&self, session: &str, last: usize) -> Vec<serde_json::Value> {
+        lvz_agent::trace::read_installed(session, last)
+    }
+}
+
+/// `POST /v1/confirm` runs the stored call, then phrases the result.
+pub(crate) struct ConfirmBridge {
+    tools: ToolRegistry,
+    agent: Arc<dyn AgentHandle>,
+    rooms: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    users: std::collections::HashMap<String, std::collections::HashSet<String>>,
+}
+
+impl ConfirmBridge {
+    pub(crate) fn new(
+        tools: ToolRegistry,
+        agent: Arc<dyn AgentHandle>,
+        rooms: std::collections::HashMap<String, Vec<String>>,
+        users: std::collections::HashMap<String, Vec<String>>,
+    ) -> Self {
+        let to_set = |map: std::collections::HashMap<String, Vec<String>>| {
+            map.into_iter()
+                .map(|(key, names)| (key, names.into_iter().collect()))
+                .collect()
+        };
+        Self {
+            tools,
+            agent,
+            rooms: to_set(rooms),
+            users: to_set(users),
+        }
+    }
+}
+
+#[async_trait]
+impl lvz_gw_http::ConfirmExec for ConfirmBridge {
+    async fn confirm(&self, body: lvz_gw_http::ConfirmBody) -> (u16, serde_json::Value) {
+        use futures::StreamExt;
+        use lvz_protocol::{
+            enter_confirmed, enter_turn, enter_work_scope, tools_for, Event, Origin, TurnRequest,
+        };
+        use tokio_util::sync::CancellationToken;
+
+        let rooms = self.rooms.clone();
+        let users = self.users.clone();
+        let room = body.context.room.clone();
+        let sender = body.context.sender.clone();
+        let decision = lvz_agent::confirm::take_if(
+            &body.code,
+            &room,
+            &sender,
+            body.context.seq,
+            &body.context.event_id,
+            |tool| {
+                let grant = tools_for(&rooms, &users, &room, &sender);
+                lvz_protocol::tool_permitted(grant.as_deref(), tool)
+            },
+        );
+        let row = match decision {
+            lvz_agent::confirm::ConfirmDecision::Ready(row) => row,
+            lvz_agent::confirm::ConfirmDecision::Refuse(notice) => {
+                return (409, serde_json::json!({ "error": notice, "text": notice }));
+            }
+        };
+        let marker = lvz_agent::confirm::marker(&row.tool, &row.args);
+        let token = CancellationToken::new();
+        let output = enter_turn(
+            None,
+            Origin::Confirmed {
+                code: row.code.clone(),
+                confirmer: sender.clone(),
+            },
+            enter_confirmed(
+                marker,
+                enter_work_scope(
+                    &row.session,
+                    token,
+                    self.tools.invoke(&row.tool, row.args.clone()),
+                ),
+            ),
+        )
+        .await;
+        let raw = match output {
+            Ok(output) => output.content,
+            Err(err) => err.to_string(),
+        };
+        let turn = TurnRequest::new(
+            row.session.clone(),
+            format!("Explain this tool result in one short paragraph.\n{raw}"),
+        )
+        .with_allowed_tools(Vec::<String>::new())
+        .with_origin(Origin::Cli);
+        let text = match self.agent.submit(turn).await {
+            Ok(mut stream) => {
+                let mut text = String::new();
+                let mut failed = false;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(Event::TextDelta(delta)) => text.push_str(&delta),
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if failed || text.trim().is_empty() {
+                    raw
+                } else {
+                    text
+                }
+            }
+            Err(_) => raw,
+        };
+        (200, serde_json::json!({ "text": text, "tool": row.tool }))
+    }
+}
+
+/// `GET /v1/outbox` over the agent's durable outbox.
+pub(crate) struct OutboxBridge(lvz_agent::outbox::Outbox);
+
+impl lvz_gw_http::OutboxRead for OutboxBridge {
+    fn since(&self, after: u64) -> Vec<lvz_gw_http::OutRecord> {
+        self.0
+            .since(after)
+            .into_iter()
+            .map(|item| lvz_gw_http::OutRecord {
+                seq: item.seq,
+                body: serde_json::json!({
+                    "seq": item.seq,
+                    "session": item.session,
+                    "kind": item.kind,
+                    "text": item.text,
+                    "images": item.images,
+                }),
+            })
+            .collect()
+    }
+
+    fn ack(&self, seq: u64) {
+        self.0.ack(seq);
+    }
+
+    fn poke(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.0.poke()
+    }
+}
+
+/// Open the outbox, and deliver each finished detached job as a continuation turn.
+///
+/// `None` when the directory cannot be created. The turn still returns early; the reply
+/// stays in the job table until a later process can write the outbox.
+pub(crate) fn arm_detached(
+    config: &crate::Config,
+    agent: std::sync::Arc<dyn lvz_protocol::AgentHandle>,
+) -> Option<std::sync::Arc<dyn lvz_gw_http::OutboxRead>> {
+    let dir = config
+        .memory
+        .path
+        .clone()
+        .unwrap_or_else(|| std::path::PathBuf::from(".lavoisier"));
+    let outbox = match lvz_agent::outbox::Outbox::open_local(&dir) {
+        Ok(outbox) => outbox,
+        Err(err) => {
+            tracing::error!(error = %err, "detached outbox did not open");
+            return None;
+        }
+    };
+    lvz_agent::jobs::global().set_detached(true);
+    let hook_box = outbox.clone();
+    lvz_agent::jobs::global().set_terminal_hook(std::sync::Arc::new(move |session, text| {
+        let agent = agent.clone();
+        let outbox = hook_box.clone();
+        let session = session.to_string();
+        let text = text.to_string();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                deliver(agent, outbox, session, text).await;
+            });
+        }
+    }));
+    Some(std::sync::Arc::new(OutboxBridge(outbox)))
+}
+
+async fn deliver(
+    agent: std::sync::Arc<dyn lvz_protocol::AgentHandle>,
+    outbox: lvz_agent::outbox::Outbox,
+    session: String,
+    raw: String,
+) {
+    use futures::StreamExt;
+    let turn = lvz_protocol::TurnRequest::new(session.clone(), raw.clone()).with_origin(
+        lvz_protocol::Origin::Job {
+            id: session.clone(),
+        },
+    );
+    let mut reply = String::new();
+    let mut failed = false;
+    match agent.submit(turn).await {
+        Ok(mut stream) => {
+            while let Some(event) = stream.next().await {
+                match event {
+                    Ok(lvz_protocol::Event::TextDelta(text)) => reply.push_str(&text),
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(_) => failed = true,
+    }
+    if failed || reply.trim().is_empty() {
+        reply = raw;
+    }
+    outbox.publish(session, reply);
+}
+
+impl lvz_gw_http::LeaseRecover for LeaseHook {
+    fn recover(
+        &self,
+        lease_generation: u64,
+    ) -> Result<lvz_gw_http::RecoverReport, lvz_gw_http::RecoverRefuse> {
+        match lvz_agent::jobs::adopt(lease_generation) {
+            Ok(lvz_agent::jobs::Adopted::Recovered { jobs }) => {
+                Ok(lvz_gw_http::RecoverReport::Recovered { jobs })
+            }
+            Ok(lvz_agent::jobs::Adopted::Already) => {
+                Ok(lvz_gw_http::RecoverReport::AlreadyRecovered)
+            }
+            Err(lvz_agent::jobs::AdoptErr::Stale { .. }) => {
+                Err(lvz_gw_http::RecoverRefuse::StaleLease)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -166,7 +415,7 @@ mod tests {
         let jobs = lvz_schedule::ScheduleJob::parse_file(SCHEDULE, 0, 0).unwrap();
         let reg = Arc::new(ScheduleRegistry::new(jobs));
         let names = |c: &crate::Cli| -> Vec<String> {
-            crate::build_tool_registry(c, None, "m".into(), &[], Some(&reg))
+            crate::build_tool_registry(c, None, "m".into(), &[], Some(&reg), false)
                 .defs()
                 .into_iter()
                 .map(|d| d.name)

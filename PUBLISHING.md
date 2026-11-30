@@ -51,6 +51,13 @@ help@crates.io.)
 Note: publishing is **public and effectively permanent** (a version can be yanked but not deleted).
 Bump only the crates whose source actually changed (and any crate that depends on a bumped crate, so its
 version requirement still resolves); leave the rest at their published version. Latest changed set
+(`v0.19.0`): **confirm gate, trace, detached jobs, cancel, async attempts**. `lavoisier` 0.18.20→**0.19.0**,
+`lvz-protocol` 0.1.12→**0.2.0**, `lvz-agent` 0.1.19→**0.2.0**, `lvz-memory` 0.3.3→**0.4.0**,
+`lvz-tools` 0.1.3→**0.2.0**, `lvz-gw-http` 0.1.3→**0.2.0**, `lvz-schedule` 0.4.3→**0.5.0**.
+`lvz-xai` stays **0.1.5** and `lvz-gw-matrix` stays **0.7.7**.
+Publish order `lvz-protocol` → `lvz-tools` → `lvz-schedule` → `lvz-gw-http` → `lvz-agent` → `lvz-memory` → `lavoisier`.
+Do not publish from the draft that introduces this note.
+Earlier changed set
 (`v0.18.20`): **abort a required Responses round on the first message item**. `lvz-protocol`
 (0.1.11→**0.1.12** — `ChatRequest::abort_message_before_tool`, not sent on the provider wire,
 and `StopReason::MESSAGE_BEFORE_TOOL`), `lvz-xai` (0.1.4→**0.1.5** — drops the SSE body at the
