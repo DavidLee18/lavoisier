@@ -21,8 +21,9 @@ binary with `cargo binstall lavoisier` (no Rust toolchain needed) or build from 
 Each crate must already be on crates.io before the crates that depend on it. Dry-run first:
 
 ```sh
-for c in lvz-protocol lvz-context lvz-anthropic lvz-google lvz-xai lvz-claude-cli \
-         lvz-tune lvz-legion lvz-tools lvz-schedule lvz-gw-http lvz-gw-matrix lvz-gw-cron lvz-gw-slack lvz-agent lvz-memory lavoisier; do
+for c in lvz-protocol lvz-xai lvz-anthropic lvz-claude-cli lvz-google lvz-gw-a2a \
+         lvz-gw-acp lvz-gw-http lvz-gw-slack lvz-gw-tui lvz-legion lvz-mcp lvz-context \
+         lvz-tools lvz-agent lvz-memory lvz-schedule lvz-gw-cron lvz-gw-matrix lvz-tune lavoisier; do
   cargo publish -p "$c" --dry-run || break
 done
 ```
@@ -35,8 +36,9 @@ Then publish for real, **in this order**. Two limits to know:
   (~14 new crates) completes hands-off in roughly 1.5 hours:
 
 ```sh
-for c in lvz-protocol lvz-context lvz-anthropic lvz-google lvz-xai lvz-claude-cli \
-         lvz-tune lvz-legion lvz-tools lvz-schedule lvz-gw-http lvz-gw-matrix lvz-gw-cron lvz-gw-slack lvz-agent lvz-memory lavoisier; do
+for c in lvz-protocol lvz-xai lvz-anthropic lvz-claude-cli lvz-google lvz-gw-a2a \
+         lvz-gw-acp lvz-gw-http lvz-gw-slack lvz-gw-tui lvz-legion lvz-mcp lvz-context \
+         lvz-tools lvz-agent lvz-memory lvz-schedule lvz-gw-cron lvz-gw-matrix lvz-tune lavoisier; do
   until out=$(cargo publish -p "$c" 2>&1); do
     echo "$out" | grep -qiE '429|Too Many Requests' || { echo "$out" | tail; echo "HARD FAIL: $c"; exit 1; }
     echo "rate-limited on $c — sleeping 11m…"; sleep 660
