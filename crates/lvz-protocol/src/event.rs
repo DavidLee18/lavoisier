@@ -238,6 +238,15 @@ pub enum StopReason {
     Other(String),
 }
 
+impl StopReason {
+    /// Local stop emitted when a required-tool Responses stream is cancelled because a
+    /// `message` output item arrived before any `function_call`.
+    ///
+    /// This is not a provider wire value. The xAI Responses adapter emits it after dropping
+    /// the SSE body. Other transports never produce it. The string is `message_before_tool`.
+    pub const MESSAGE_BEFORE_TOOL: &'static str = "message_before_tool";
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
