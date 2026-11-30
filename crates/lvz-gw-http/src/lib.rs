@@ -7,12 +7,17 @@
 //!
 //! Surface:
 //! - `GET  /health`   — liveness probe.
-//! - `POST /v1/turns` — submit one turn (`{ "session"?, "input" }`), stream the resulting
+//! - `POST /v1/turns` — submit one turn
+//!   (`{ "session"?, "input", "sender"?, "allowed_tools"? }`), stream the resulting
 //!   events back as **Server-Sent Events** (one JSON-encoded [`Event`] per `data:` frame).
-//! - `GET  /v1/ws`    — a **WebSocket**: send a turn JSON per message, receive the event
-//!   stream as JSON text frames; the socket stays open for further turns.
+//!   A turn with no usable `sender` is granted no tools. `allowed_tools` can only narrow
+//!   the server policy. Every turn is submitted with an allowlist, never the full tool set.
+//! - `GET  /v1/ws`    — a **WebSocket**: each text frame is the same turn JSON as
+//!   `POST /v1/turns`, and the same tool policy applies. Events come back as JSON text
+//!   frames; the socket stays open for further turns.
 //! - `POST /v1/jobs/{id}` — only with [`GatewayConfig::with_jobs`]: run one attempt of a
-//!   scheduled job for an external clock (see [`jobs`]).
+//!   scheduled job for an external clock (see [`jobs`]). The jobs route does not use the
+//!   turn tool policy.
 
 #![warn(missing_docs)]
 
@@ -45,7 +50,7 @@ use axum::{
 };
 use futures::stream::{self, BoxStream, StreamExt};
 use lvz_protocol::{
-    AgentError, AgentHandle, Event, Gateway, GatewayError, TurnContext, TurnRequest,
+    AgentError, AgentHandle, Event, Gateway, GatewayError, ToolPolicy, TurnContext, TurnRequest,
 };
 use serde::Deserialize;
 
@@ -62,6 +67,9 @@ pub struct GatewayConfig {
     rate_limit: Option<(u32, Duration)>,
     /// Serve `POST /v1/jobs/{id}` through this runner (behind the same guard).
     jobs: Option<Arc<dyn jobs::JobRunner>>,
+    /// Room and member tool policy for `POST /v1/turns` and `GET /v1/ws`.
+    /// Empty (the default) grants no tools on every turn.
+    tool_policy: ToolPolicy,
 }
 
 impl GatewayConfig {
@@ -82,6 +90,15 @@ impl GatewayConfig {
     /// Serve `POST /v1/jobs/{id}` (one attempt of a scheduled job per call) through `runner`.
     pub fn with_jobs(mut self, runner: Arc<dyn jobs::JobRunner>) -> Self {
         self.jobs = Some(runner);
+        self
+    }
+
+    /// Apply the room and member tool policy to every HTTP and WebSocket turn.
+    ///
+    /// The default policy is empty, which grants no tools. There is no switch that
+    /// restores the full tool set: a turn is always submitted with an allowlist.
+    pub fn with_tool_policy(mut self, policy: ToolPolicy) -> Self {
+        self.tool_policy = policy;
         self
     }
 }
@@ -130,6 +147,7 @@ impl HttpGateway {
         let state = Arc::new(AppState {
             agent,
             metrics: Arc::new(Metrics::default()),
+            policy: Arc::new(config.tool_policy.clone()),
         });
         let jobs = config.jobs.clone();
         let guard = Arc::new(Guard::new(config));
@@ -154,6 +172,7 @@ impl HttpGateway {
 struct AppState {
     agent: SharedAgent,
     metrics: Arc<Metrics>,
+    policy: Arc<ToolPolicy>,
 }
 
 #[async_trait]
@@ -426,24 +445,67 @@ impl MetricTap {
 
 /// Inbound turn payload. `session` defaults so a single-session client can omit it.
 ///
-/// `context` is optional. An older caller that does not send it still decodes, and unknown
-/// fields on the object are ignored (`TurnDto` does not deny them).
+/// `sender` is the principal the caller attributes the turn to. Absent, null, empty,
+/// whitespace-only, or longer than 255 bytes means there is no sender context, and the
+/// turn is granted no tools. `allowed_tools`, when present, can only narrow the server
+/// policy. `context` is the trusted caller identity from the Matrix endpoint. Unknown
+/// keys are ignored so older and newer callers keep working.
 #[derive(Deserialize)]
 struct TurnDto {
     #[serde(default = "default_session")]
     session: String,
     input: String,
+    #[serde(default)]
+    sender: Option<String>,
+    #[serde(default)]
+    allowed_tools: Option<Vec<String>>,
     /// Trusted caller identity. Set by the Matrix endpoint; absent for a plain CLI client.
     #[serde(default)]
     context: Option<TurnContext>,
 }
 
-fn turn_from_dto(dto: TurnDto) -> TurnRequest {
-    let mut turn = TurnRequest::new(dto.session, dto.input);
+/// Build the agent turn for `dto`. The allowlist is always `Some`: this path never
+/// asks the agent for its full tool set. A present `context` is attached unchanged.
+fn build_turn(policy: &ToolPolicy, dto: TurnDto) -> TurnRequest {
+    let granted = policy.closed_tools_for(
+        &dto.session,
+        dto.sender.as_deref(),
+        dto.allowed_tools.as_deref(),
+    );
+    let dropped = dropped_tool_count(policy, &dto, &granted);
+    tracing::debug!(
+        room = %dto.session,
+        granted = granted.len(),
+        dropped,
+        "HTTP turn tool grant"
+    );
+    let mut turn = TurnRequest::new(dto.session, dto.input).with_allowed_tools(granted);
     if let Some(ctx) = dto.context {
         turn = turn.with_context(ctx);
     }
     turn
+}
+
+/// Names refused on this turn: caller-requested names that were not granted, plus policy
+/// names the caller's list removed. The body and the tool names are not logged.
+fn dropped_tool_count(policy: &ToolPolicy, dto: &TurnDto, granted: &[String]) -> usize {
+    let have: HashSet<&str> = granted.iter().map(String::as_str).collect();
+    let mut dropped = 0;
+    if let Some(requested) = &dto.allowed_tools {
+        dropped += requested
+            .iter()
+            .filter(|name| !have.contains(name.as_str()))
+            .count();
+    }
+    if let Some(sender) = ToolPolicy::accepted_sender(dto.sender.as_deref()) {
+        if let Some(base) = policy.tools_for(&dto.session, sender) {
+            dropped += base
+                .iter()
+                .filter(|name| !have.contains(name.as_str()))
+                .count();
+        }
+    }
+    dropped
 }
 
 fn default_session() -> String {
@@ -467,7 +529,7 @@ async fn post_turn(
     State(state): State<Arc<AppState>>,
     Json(dto): Json<TurnDto>,
 ) -> Sse<BoxStream<'static, Result<SseEvent, Infallible>>> {
-    let turn = turn_from_dto(dto);
+    let turn = build_turn(&state.policy, dto);
     let body: BoxStream<'static, Result<SseEvent, Infallible>> =
         match state.agent.submit(turn).await {
             Ok(events) => instrument(events, state.metrics.clone())
@@ -510,7 +572,7 @@ async fn ws_loop(mut socket: WebSocket, state: Arc<AppState>) {
                 continue;
             }
         };
-        let turn = turn_from_dto(dto);
+        let turn = build_turn(&state.policy, dto);
         match state.agent.submit(turn).await {
             Ok(events) => {
                 let mut events = instrument(events, state.metrics.clone());
@@ -583,23 +645,63 @@ mod tests {
         let dto: TurnDto = serde_json::from_str(r#"{"input":"hi"}"#).unwrap();
         assert_eq!(dto.session, "default");
         assert_eq!(dto.input, "hi");
+        assert!(dto.sender.is_none());
+        assert!(dto.allowed_tools.is_none());
         assert!(dto.context.is_none());
-        let turn = turn_from_dto(dto);
-        assert!(turn.context.is_none());
-    }
 
-    #[test]
-    fn turn_dto_keeps_context_and_ignores_unknown_fields() {
-        let dto: TurnDto = serde_json::from_str(
-            r#"{"input":"hi","extra":1,"context":{"sender":"@a:hs","event_id":"$e","room":"!r:hs","seq":3,"origin_ts_ms":9,"raw_input":"hi","future":true}}"#,
+        // Older callers may send extra keys. They must still parse.
+        let extra: TurnDto =
+            serde_json::from_str(r#"{"input":"hi","sender":null,"note":"legacy"}"#).unwrap();
+        assert!(extra.sender.is_none());
+        assert!(extra.allowed_tools.is_none());
+        assert!(extra.context.is_none());
+
+        let full: TurnDto = serde_json::from_str(
+            r#"{"session":"!room:server","input":"text","sender":"@user:server","allowed_tools":["read_file"],"extra":1,"context":{"sender":"@a:hs","event_id":"$e","room":"!r:hs","seq":3,"origin_ts_ms":9,"raw_input":"hi","future":true}}"#,
         )
         .unwrap();
-        let turn = turn_from_dto(dto);
-        let ctx = turn.context.expect("context");
+        assert_eq!(full.session, "!room:server");
+        assert_eq!(full.input, "text");
+        assert_eq!(full.sender.as_deref(), Some("@user:server"));
+        assert_eq!(
+            full.allowed_tools.as_deref(),
+            Some(["read_file".to_string()].as_slice())
+        );
+        let ctx = full.context.as_ref().expect("context");
         assert_eq!(ctx.sender, "@a:hs");
         assert_eq!(ctx.room, "!r:hs");
         assert_eq!(ctx.seq, 3);
         assert_eq!(ctx.raw_input, "hi");
+    }
+
+    #[test]
+    fn build_turn_always_sets_an_allowlist_and_keeps_context() {
+        let bare: TurnDto = serde_json::from_str(r#"{"session":"!ops:hs","input":"hi"}"#).unwrap();
+        let open = build_turn(&ToolPolicy::default(), bare);
+        assert_eq!(open.allowed_tools, Some(Vec::new()));
+        assert_eq!(open.session, "!ops:hs");
+        assert_eq!(open.input, "hi");
+        assert!(open.context.is_none());
+
+        let policy = ToolPolicy::default()
+            .with_room_tools([("!ops:hs".into(), vec!["shell".into(), "read_file".into()])])
+            .with_user_tools([(
+                "@admin:hs".into(),
+                vec!["read_file".into(), "write_file".into()],
+            )]);
+        let listed: TurnDto = serde_json::from_str(
+            r#"{"session":"!ops:hs","input":"hi","sender":"@admin:hs","allowed_tools":["read_file","shell"],"context":{"sender":"@a:hs","event_id":"$e","room":"!r:hs","seq":3,"origin_ts_ms":9,"raw_input":"hi"}}"#,
+        )
+        .unwrap();
+        let turn = build_turn(&policy, listed);
+        assert_eq!(turn.allowed_tools, Some(vec!["read_file".to_string()]));
+        assert_eq!(turn.context.as_ref().expect("context").sender, "@a:hs");
+
+        let blank: TurnDto = serde_json::from_str(
+            r#"{"session":"!ops:hs","input":"hi","sender":"  ","allowed_tools":["read_file"]}"#,
+        )
+        .unwrap();
+        assert_eq!(build_turn(&policy, blank).allowed_tools, Some(Vec::new()));
     }
 
     #[test]

@@ -117,6 +117,23 @@ pub enum ServerTool {
     UrlContext,
 }
 
+impl ServerTool {
+    /// The name providers and the turn allowlist use for this tool.
+    ///
+    /// These are the `--server-tools` names and the wire names: `web_search`, `web_fetch`,
+    /// `code_execution`, `x_search`, `collections_search`, and `url_context`.
+    pub fn tool_name(&self) -> &'static str {
+        match self {
+            Self::WebSearch { .. } => "web_search",
+            Self::WebFetch { .. } => "web_fetch",
+            Self::CodeExecution => "code_execution",
+            Self::XSearch { .. } => "x_search",
+            Self::CollectionsSearch { .. } => "collections_search",
+            Self::UrlContext => "url_context",
+        }
+    }
+}
+
 /// An Anthropic-defined tool whose argument schema the model already knows — declared by a
 /// versioned `type` rather than a custom `input_schema`. The model invokes it as an ordinary
 /// `tool_use` (so it flows through [`Event::ToolUseStart`](crate::Event::ToolUseStart) and is
@@ -195,6 +212,15 @@ pub struct ChatRequest {
     /// The model calls them as normal `tool_use` blocks; non-Anthropic providers ignore them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub builtin_tools: Vec<BuiltinTool>,
+    /// When set, the xAI Responses transport cancels the SSE body at the first `message`
+    /// output item if no `function_call` has been seen, and ends the stream with
+    /// [`StopReason::MESSAGE_BEFORE_TOOL`](crate::StopReason::MESSAGE_BEFORE_TOOL).
+    ///
+    /// Not sent on the provider wire. Default `false`: the stream runs to completion.
+    /// Callers set it for one `tool_choice=required` attempt only; the re-ask leaves it
+    /// clear so a second message is not cancelled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub abort_message_before_tool: bool,
 }
 
 impl ChatRequest {
@@ -217,6 +243,7 @@ impl ChatRequest {
             server_tools: Vec::new(),
             mcp_servers: Vec::new(),
             builtin_tools: Vec::new(),
+            abort_message_before_tool: false,
         }
     }
 

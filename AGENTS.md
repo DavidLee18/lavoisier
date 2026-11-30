@@ -128,7 +128,13 @@ is the **intersection** when both maps apply, otherwise that member's own set. S
 consult the member map (a tool job dispatches through the registry; a prompt job has no sender). The mechanism is a keystone change — a new
 `TurnRequest.allowed_tools: Option<Vec<String>>` enforced in the agent's `run_loop` (filters the
 advertised `tool_defs` *and* refuses a non-allowed `invoke`); the *policy* (`tools_for(room, sender)`)
-stays in the Matrix gateway. A **home room** (`MATRIX_HOME_ROOM` / `[gateway] matrix_home_room`) gets a
+lives in `ToolPolicy` (`lvz-protocol`) and the Matrix gateway delegates to it. The HTTP and WebSocket
+gateway applies the same policy, filled from these two maps even when `serve_matrix` is false. Every
+HTTP and WebSocket turn is submitted with `allowed_tools: Some(...)`, never the full set: no usable
+`sender` grants no tools, a room and member the maps do not constrain grants no tools (stricter than
+Matrix, where `None` from `tools_for` still means the full catalogue), and a request `allowed_tools`
+list can only narrow the grant. Provider-hosted server tools are filtered by the same allowlist.
+A **home room** (`MATRIX_HOME_ROOM` / `[gateway] matrix_home_room`) gets a
 friendly "going offline" notice on SIGTERM/Ctrl-C — the serve loop races `/sync` against a shutdown
 signal and returns `Ok`, and the CLI joins gateways with `select_all` (not `join_all`) so the first to
 finish ⇒ a clean whole-process exit. Both this notice and schedule reports are **gateway-initiated**
