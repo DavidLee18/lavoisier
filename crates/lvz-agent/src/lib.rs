@@ -23,13 +23,18 @@
 //! Token usage is summed across every round-trip — including the compaction call — which is
 //! the metric that matters (§6.4) and is enforced against an optional budget.
 //!
-//! A live OBS/PiKVM/schedule status ask forces [`ToolChoice::Required`] on the first round only.
-//! Later rounds send [`ToolChoice::Auto`], so the model can answer instead of being forced into
-//! another tool call. The turn does not retry on the fallback model when that first round has no
-//! tool call, and it stops after [`MAX_LIVE_OPS_ROUNDS`] tool-capable provider calls. One more
-//! call then runs with [`ToolChoice::None`] and no tools advertised, so the model can summarise.
-//! An incomplete / max-token message with no tool call is an error, not the room answer. Text
-//! and thinking from a discarded round-trip are not forwarded.
+//! The first model round of every turn that advertises at least one tool forces
+//! [`ToolChoice::Required`]. Later rounds send [`ToolChoice::Auto`], so the model can answer
+//! in prose instead of being forced into another tool call. A round with no tools advertised
+//! omits the field (an empty grant) or sends [`ToolChoice::None`] (the live-ops summary).
+//! A live OBS/PiKVM/schedule status ask still stops after [`MAX_LIVE_OPS_ROUNDS`]
+//! tool-capable provider calls, then makes one summary call with no tools. The turn does not
+//! retry on the fallback model when a completed round has no tool call. An incomplete /
+//! max-token message with no tool call is an error, not the room answer, unless
+//! [`AgentConfig::required_tool_retry`] or [`AgentConfig::truncation_retry`] re-asks it.
+//! With required-tool retry on, a Responses stream that yields a `message` item before any
+//! function call is cancelled immediately and that same one-shot retry is spent; reasoning
+//! items do not cancel it. Text and thinking from a discarded round-trip are not forwarded.
 
 #![warn(missing_docs)]
 
@@ -111,9 +116,29 @@ const MAX_EDIT_NUDGES: usize = 2;
 const MAX_TOOL_CLAIM_NUDGES: usize = MAX_EDIT_NUDGES;
 
 /// Tool-capable provider calls allowed for one live OBS/PiKVM/schedule status ask. The
-/// first is [`ToolChoice::Required`]; the rest are [`ToolChoice::Auto`]. When the cap is
-/// reached the loop makes one more call with no tools, to summarise.
+/// first model round of every turn that offers tools is [`ToolChoice::Required`]; later
+/// rounds are [`ToolChoice::Auto`]. When the cap is reached the loop makes one more call
+/// with no tools, to summarise.
 const MAX_LIVE_OPS_ROUNDS: u32 = 3;
+
+/// Most times one turn re-asks a round that ended incomplete or at `max_tokens` with no tool
+/// call ([`AgentConfig::truncation_retry`]). Each retry doubles the round's output budget.
+const MAX_TRUNCATION_RETRIES: u32 = 2;
+
+/// Most times one turn re-asks a [`ToolChoice::Required`] round that produced no tool call
+/// ([`AgentConfig::required_tool_retry`]). That covers both an early cancel, when the stream's
+/// first message item arrives before any function call, and a round that runs to `incomplete`
+/// or `max_tokens`. The re-ask keeps `tool_choice=required` and, unless truncation retry also
+/// doubles it, the same budget. The re-ask is not cancelled early.
+const MAX_REQUIRED_TOOL_RETRIES: u32 = 1;
+
+/// The output budget a truncation retry never raises a round above.
+const TRUNCATION_RETRY_CEILING: u32 = 16_384;
+
+/// User turn appended when a required round is cut off before any tool call. The truncated
+/// assistant text is not stored and is not shown.
+const REQUIRED_TOOL_NUDGE: &str = "Your previous reply was cut off before any tool call. \
+Respond now with exactly one tool call and no prose.";
 
 /// User turn appended once the live-ops cap is reached. The following request advertises
 /// no tools.
@@ -265,7 +290,42 @@ pub struct AgentConfig {
     ///
     /// A tool the chosen provider does not declare is **refused** at negotiation rather than
     /// dropped, so asking for `x_search` on Anthropic fails loudly instead of quietly doing nothing.
+    ///
+    /// When a turn sets `allowed_tools`, only entries whose [`ServerTool::tool_name`] is in
+    /// that set are offered. `Some([])` offers none. `None` offers this whole list.
     pub server_tools: Vec<ServerTool>,
+    /// **Truncation retry** (`--truncation-retry`, `[agent] truncation_retry`): when a round ends
+    /// incomplete or at `max_tokens` with **no** tool call, re-ask the same round with its output
+    /// budget doubled (capped at `TRUNCATION_RETRY_CEILING`, at most `MAX_TRUNCATION_RETRIES`
+    /// times per turn) instead of failing the turn. On `xai-responses` / grok-4.3,
+    /// `max_output_tokens` caps visible output only (reasoning and function-call tokens do not
+    /// count), and `Usage.output_tokens` is the provider total including reasoning, so tokens
+    /// used can exceed the budget without the cap being spent. `response.incomplete` can also
+    /// come from `max_time_limit` or `max_prompt_tokens`.
+    /// **Off by default**: it spends more output tokens.
+    pub truncation_retry: bool,
+    /// **Required-tool retry** (`--required-tool-retry`, `[agent] required_tool_retry`): when a
+    /// round whose tool choice was [`ToolChoice::Required`] ends incomplete or at `max_tokens`
+    /// with **no** tool call, drop the truncated prose (it is not shown and not stored), append
+    /// one user nudge, and re-ask that round with `tool_choice=required`. At most once per turn
+    /// (`MAX_REQUIRED_TOOL_RETRIES`). The output budget stays the same unless
+    /// [`truncation_retry`](Self::truncation_retry) is also on.
+    ///
+    /// On the xAI Responses transport the same flag also cancels the SSE body at the first
+    /// `message` output item if no `function_call` has been seen yet (`reasoning` does not
+    /// cancel). The partial message is discarded and the one retry above is spent immediately,
+    /// instead of waiting for the output budget. The re-ask is not armed, so if it also starts
+    /// with a message the stream runs to completion and the end-of-round rules below apply.
+    /// No second nudge.
+    ///
+    /// Precedence when both are on: the nudge runs first, and if truncation retry can still
+    /// double the budget that double is applied on the **same** re-ask (one step, both
+    /// effects, still capped at `TRUNCATION_RETRY_CEILING`). After the one nudge is spent,
+    /// further truncated rounds follow truncation retry alone — budget doubles, no second
+    /// nudge, truncated prose still not stored — until that cap is spent. Then the turn fails
+    /// with the same truncated-round error. An `auto` round never takes this path.
+    /// **Off by default**, which leaves the stream running to completion.
+    pub required_tool_retry: bool,
 }
 
 /// Above this fraction of dependency context removed, the estimate-based radius counterfactual
@@ -302,6 +362,8 @@ impl Default for AgentConfig {
             cost_weights: CostWeights::default(),
             radius_reexploration_risk: 0.5,
             server_tools: Vec::new(),
+            truncation_retry: false,
+            required_tool_retry: false,
         }
     }
 }
@@ -379,6 +441,18 @@ impl AgentConfig {
     /// Enable the no-edit completion guard (don't let an edit task finish with zero file changes).
     pub fn with_require_edit(mut self, on: bool) -> Self {
         self.require_edit = on;
+        self
+    }
+
+    /// Enable the truncation retry (see [`AgentConfig::truncation_retry`]).
+    pub fn with_truncation_retry(mut self, on: bool) -> Self {
+        self.truncation_retry = on;
+        self
+    }
+
+    /// Enable the required-tool retry (see [`AgentConfig::required_tool_retry`]).
+    pub fn with_required_tool_retry(mut self, on: bool) -> Self {
+        self.required_tool_retry = on;
         self
     }
 
@@ -842,6 +916,13 @@ async fn run_loop(
     session: String,
     cancel: tokio_util::sync::CancellationToken,
 ) {
+    // Install the process-wide test subscriber before any log in this function.
+    // Parallel tests otherwise race the callsite interest cache: the first thread
+    // to touch a callsite with no subscriber caches `Interest::never`, and a later
+    // `LogCapture` misses the line. One subscriber, installed once, keeps that
+    // cache stable. The buffer itself stays thread-local.
+    #[cfg(test)]
+    tests::ensure_log_capture_subscriber();
     let started = std::time::Instant::now();
     // Per-turn tool allowlist (e.g. a gateway's room/member permissions): advertise only the
     // permitted tools to the model. Enforcement is repeated at `invoke` below as defence in depth.
@@ -978,7 +1059,19 @@ async fn run_loop(
     let mut model_cursor = breaker.first_available(fallbacks.len());
 
     let mut live_ops_summary = false;
+    // Truncation / required-tool retry state. A re-asked round increments `replayed_rounds`
+    // once, so it does not advance the first-round `required` choice and does not consume a
+    // live-ops slot. `truncation_retries` only counts budget doubles; `required_retries` only
+    // counts the one nudge.
+    let mut round_budget = config.max_tokens;
+    let mut truncation_retries: u32 = 0;
+    let mut required_retries: u32 = 0;
+    let mut replayed_rounds: u32 = 0;
+    // Bumped when a stream is opened and again when that stream is cancelled, so a late
+    // event from the aborted body cannot be applied to the retry.
+    let mut stream_epoch = StreamEpoch::new();
     for _step in 0..config.max_steps {
+        let progressed_rounds = round_trips.saturating_sub(replayed_rounds);
         if cancel.is_cancelled() {
             jobs::global().fail_running(
                 &session,
@@ -991,7 +1084,7 @@ async fn run_loop(
         if let Some(done) = jobs::global().drain_ready(&session) {
             history.push(done);
         }
-        if live_ops_ask && round_trips >= MAX_LIVE_OPS_ROUNDS {
+        if live_ops_ask && progressed_rounds >= MAX_LIVE_OPS_ROUNDS {
             if live_ops_summary {
                 if !jobs::global().session_busy(&session) {
                     tracing::warn!(
@@ -1051,20 +1144,23 @@ async fn run_loop(
         // skipped from turn start until re-probed.
         let mut turn = TurnAccumulator::default();
         let mut held: Vec<Event> = Vec::new();
-        // Send `auto` whenever tools are advertised. A live-ops ask uses `required` on the
-        // first round only, so a later round can answer in prose instead of another tool call.
-        // After the live-ops cap, one round forbids tools so the model can only summarise.
+        let mut attempt_started;
+        // The first model round that offers tools is `required`. Later rounds are `auto`,
+        // so the model can answer in prose. Nothing advertised omits the field; the live-ops
+        // summary round sends `none`. A replayed truncated round does not advance
+        // `progressed_rounds`, so that retry stays `required`.
         let advertised: &[ToolDef] = if live_ops_summary { &[] } else { &tool_defs };
         let this_tool_choice = if live_ops_summary {
             Some(ToolChoice::None)
         } else if advertised.is_empty() {
             None
-        } else if live_ops_ask && round_trips == 0 {
+        } else if progressed_rounds == 0 {
             Some(ToolChoice::Required)
         } else {
             Some(ToolChoice::Auto)
         };
         'attempt: loop {
+            attempt_started = Instant::now();
             // Resolve the candidate `(provider, model)` at the cursor. Cheap-model-first (§8) only
             // applies to the primary: fallbacks name their model explicitly.
             let (active_provider, active_model): (&Arc<dyn Provider>, &str) = if model_cursor == 0 {
@@ -1094,11 +1190,24 @@ async fn run_loop(
                 task_thinking,
                 this_tool_choice.clone(),
             );
+            req.max_tokens = round_budget;
+            // Provider-hosted tools follow the same allowlist as registry tools.
+            // `None` keeps the configured set. `Some` retains only names in the set,
+            // so `Some([])` clears them. The summary round below clears them again.
+            if let Some(set) = &allowed_tools {
+                req.server_tools
+                    .retain(|tool| set.contains(tool.tool_name()));
+            }
             if live_ops_summary {
                 req.tools.clear();
                 req.server_tools.clear();
                 req.tool_choice = Some(ToolChoice::None);
             }
+            // Arm the Responses cancel only while the one required-tool retry is still
+            // available. The re-ask leaves it clear, so a second message is not cancelled.
+            req.abort_message_before_tool = config.required_tool_retry
+                && req.tool_choice == Some(ToolChoice::Required)
+                && required_retries < MAX_REQUIRED_TOOL_RETRIES;
             // Bound the initial send too (connect + response headers): a connection that hangs before
             // the first byte must also fail fast, not block forever (no provider sets an HTTP timeout).
             let opened = match tokio::time::timeout(
@@ -1153,7 +1262,12 @@ async fn run_loop(
             // stream is fine.
             let mut forwarded_any = false;
             held.clear();
+            let round_id = stream_epoch.open();
+            let mut aborted_message = false;
             loop {
+                if !stream_epoch.is_open(round_id) {
+                    break;
+                }
                 let next = match tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()).await {
                     Ok(item) => item,
                     Err(_) => {
@@ -1178,8 +1292,18 @@ async fn run_loop(
                         return;
                     }
                 };
+                if !stream_epoch.is_open(round_id) {
+                    break;
+                }
                 let Some(event) = next else { break };
                 match event {
+                    Ok(event) if is_message_before_tool_event(&event) => {
+                        let _ = turn.observe(event);
+                        discard_aborted_round(&mut turn, &mut held);
+                        stream_epoch.retire();
+                        aborted_message = true;
+                        break;
+                    }
                     Ok(event) => {
                         if let Some(forward) = turn.observe(event) {
                             forwarded_any = true;
@@ -1218,6 +1342,12 @@ async fn run_loop(
                     }
                 }
             }
+            if aborted_message {
+                // Drop the provider stream before the retry is built. The Responses transport
+                // owns the SSE body on this future and spawns nothing, so the drop aborts the
+                // HTTP request. `round_id` is already retired, so a late event is not applied.
+                drop(stream);
+            }
             // Stream completed on this candidate — mark it healthy (clears any prior demotion) and
             // proceed. The cursor stays here for the rest of the turn.
             breaker.reset(model_cursor);
@@ -1237,13 +1367,15 @@ async fn run_loop(
 
         if live_ops_summary {
             if is_truncated_stop(&turn.stop) {
+                let truncated = TruncatedRound::of(&turn, round_budget);
                 tracing::warn!(
+                    stop = truncated.stop.as_str(),
+                    output_budget = truncated.output_budget,
+                    output_tokens = truncated.output_tokens,
                     "live-ops summary ended incomplete or at max_tokens; not accepting it"
                 );
                 obs.record(&total, round_trips, false, max_result_bytes, &radius_traces);
-                let _ = tx.unbounded_send(Err(AgentError::Provider(
-                    "response incomplete (hit max_output_tokens) with no tool call".into(),
-                )));
+                let _ = tx.unbounded_send(Err(AgentError::Provider(truncated.to_string())));
                 return;
             }
             if !turn.tool_calls.is_empty() {
@@ -1279,17 +1411,105 @@ async fn run_loop(
         }
 
         if turn.tool_calls.is_empty() {
-            let truncated = is_truncated_stop(&turn.stop);
+            let stop_truncated = is_truncated_stop(&turn.stop);
+            let message_before_tool = is_message_before_tool(&turn.stop);
+            if message_before_tool {
+                discard_aborted_round(&mut turn, &mut held);
+                log_message_before_tool(
+                    round_trips,
+                    elapsed_ms(attempt_started),
+                    turn.saw_usage.then_some(turn.usage.output_tokens),
+                );
+            }
             // Incomplete / max-token prose is not an answer. Drop the held text so the room
-            // never sees the ramble.
-            if truncated {
+            // never sees the ramble. An early message cancel spends the same one retry.
+            if stop_truncated || message_before_tool {
+                let truncated = TruncatedRound::of(&turn, round_budget);
+                // Required-tool retry first, at most once, and only for a `required` round.
+                // The truncated assistant text is not stored. When truncation retry can still
+                // double the budget, that double happens on this same re-ask. After the nudge
+                // is spent, the truncation path below is unchanged.
+                let required_retry = config.required_tool_retry
+                    && this_tool_choice == Some(ToolChoice::Required)
+                    && required_retries < MAX_REQUIRED_TOOL_RETRIES;
+                if required_retry {
+                    required_retries += 1;
+                    replayed_rounds += 1;
+                    if let Some(next) = next_truncation_budget(
+                        config.truncation_retry,
+                        truncation_retries,
+                        round_budget,
+                    ) {
+                        truncation_retries += 1;
+                        round_budget = next;
+                    }
+                    if message_before_tool {
+                        tracing::warn!(
+                            stop = truncated.stop.as_str(),
+                            output_budget = truncated.output_budget,
+                            output_tokens = truncated.output_tokens,
+                            next_budget = round_budget,
+                            retry = required_retries,
+                            "aborting required round on a message item before any function call; re-asking for one tool call"
+                        );
+                    } else {
+                        tracing::warn!(
+                            stop = truncated.stop.as_str(),
+                            output_budget = truncated.output_budget,
+                            output_tokens = truncated.output_tokens,
+                            next_budget = round_budget,
+                            retry = required_retries,
+                            "turn ended incomplete or at max_tokens on tool_choice=required with no tool call; re-asking for one tool call"
+                        );
+                    }
+                    history.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::text(REQUIRED_TOOL_NUDGE)],
+                    });
+                    continue;
+                }
+                if message_before_tool && !stop_truncated {
+                    tracing::warn!(
+                        stop = truncated.stop.as_str(),
+                        output_budget = truncated.output_budget,
+                        output_tokens = truncated.output_tokens,
+                        retries = truncation_retries,
+                        required_retries = required_retries,
+                        "required round aborted on a message item and the retry budget is spent"
+                    );
+                    obs.record(&total, round_trips, false, max_result_bytes, &radius_traces);
+                    let _ = tx.unbounded_send(Err(AgentError::Provider(truncated.to_string())));
+                    return;
+                }
+                if let Some(next) = next_truncation_budget(
+                    config.truncation_retry,
+                    truncation_retries,
+                    round_budget,
+                ) {
+                    tracing::warn!(
+                        stop = truncated.stop.as_str(),
+                        output_budget = truncated.output_budget,
+                        output_tokens = truncated.output_tokens,
+                        next_budget = next,
+                        retry = truncation_retries + 1,
+                        "turn ended incomplete or at max_tokens with no tool call; re-asking with a larger output budget"
+                    );
+                    truncation_retries += 1;
+                    replayed_rounds += 1;
+                    round_budget = next;
+                    // `held` is per round: the truncated prose is dropped, never shown.
+                    continue;
+                }
                 tracing::warn!(
+                    stop = truncated.stop.as_str(),
+                    output_budget = truncated.output_budget,
+                    output_tokens = truncated.output_tokens,
+                    retries = truncation_retries,
+                    required_retries = required_retries,
                     "turn ended incomplete or at max_tokens with no tool call; not accepting as the answer"
                 );
                 obs.record(&total, round_trips, false, max_result_bytes, &radius_traces);
-                let _ = tx.unbounded_send(Err(AgentError::Provider(
-                    "response incomplete (hit max_output_tokens) with no tool call".into(),
-                )));
+                let _ = tx.unbounded_send(Err(AgentError::Provider(truncated.to_string())));
                 return;
             }
             // False-tool-claim guard: Grok (and similar) often *write* that they checked a file
@@ -1958,11 +2178,150 @@ fn is_tool_wire_event(event: &Event) -> bool {
     )
 }
 
+/// A round that ended incomplete or at `max_tokens`. Its `Display` is the error text the gateway
+/// sends. It keeps the old prefix (`response incomplete (hit max_output_tokens)`) for log and
+/// notice matchers, then names the stop, the output budget sent, and the provider's output-token
+/// total. On `xai-responses` / grok-4.3, `max_output_tokens` caps visible output only (reasoning
+/// and function-call tokens do not count). That total includes reasoning, so tokens used can
+/// exceed the budget without the cap being spent. `response.incomplete` can also come from
+/// `max_time_limit` or `max_prompt_tokens`. No usage reported means the stream may have ended early.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TruncatedRound {
+    /// `max_tokens`, `incomplete`, or the provider's other stop label.
+    stop: String,
+    /// The output budget sent for the round (`max_output_tokens` on `xai-responses`).
+    output_budget: u32,
+    /// Provider total output tokens for the round, including reasoning, `0` if none were reported.
+    /// On `xai-responses` this can exceed `output_budget` without the visible cap being spent.
+    output_tokens: u64,
+}
+
+impl TruncatedRound {
+    fn of(turn: &TurnAccumulator, output_budget: u32) -> Self {
+        let stop = match &turn.stop {
+            Some(StopReason::MaxTokens) => "max_tokens".to_string(),
+            Some(StopReason::Other(s)) => s.clone(),
+            Some(other) => format!("{other:?}"),
+            None => "none".to_string(),
+        };
+        Self {
+            stop,
+            output_budget,
+            output_tokens: turn.usage.output_tokens,
+        }
+    }
+}
+
+impl std::fmt::Display for TruncatedRound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "response incomplete (hit max_output_tokens) with no tool call: stop={}, \
+             output budget {} tokens, {} output tokens used",
+            self.stop, self.output_budget, self.output_tokens
+        )?;
+        if self.output_tokens == 0 {
+            f.write_str("; no usage reported, the stream may have ended early")?;
+        }
+        Ok(())
+    }
+}
+
+/// The output budget for a truncation retry, or `None` when the retry is off, used up, or the
+/// budget is already at [`TRUNCATION_RETRY_CEILING`].
+fn next_truncation_budget(enabled: bool, retries: u32, budget: u32) -> Option<u32> {
+    if !enabled || retries >= MAX_TRUNCATION_RETRIES || budget >= TRUNCATION_RETRY_CEILING {
+        return None;
+    }
+    Some(budget.saturating_mul(2).clamp(1, TRUNCATION_RETRY_CEILING))
+}
+
 fn is_truncated_stop(stop: &Option<StopReason>) -> bool {
     match stop {
         Some(StopReason::MaxTokens) => true,
         Some(StopReason::Other(s)) if s == "incomplete" => true,
         _ => false,
+    }
+}
+
+fn is_message_before_tool(stop: &Option<StopReason>) -> bool {
+    match stop {
+        Some(reason) => is_message_before_tool_reason(reason),
+        None => false,
+    }
+}
+
+fn is_message_before_tool_reason(reason: &StopReason) -> bool {
+    matches!(reason, StopReason::Other(s) if s == StopReason::MESSAGE_BEFORE_TOOL)
+}
+
+fn is_message_before_tool_event(event: &Event) -> bool {
+    matches!(event, Event::Done(reason) if is_message_before_tool_reason(reason))
+}
+
+/// Drop prose and any tool calls accumulated on a cancelled required round.
+///
+/// Usage and the stop reason stay, so the retry log can still report output tokens when
+/// the provider sent them before the cancel. Nothing here is forwarded.
+fn discard_aborted_round(turn: &mut TurnAccumulator, held: &mut Vec<Event>) {
+    held.clear();
+    turn.text.clear();
+    turn.tool_calls.clear();
+    turn.by_id.clear();
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Structured abort line. No message text: `reason` is a fixed tag.
+fn log_message_before_tool(round: u32, elapsed_ms: u64, output_tokens: Option<u64>) {
+    match output_tokens {
+        Some(output_tokens) => {
+            tracing::info!(
+                round,
+                reason = "message_before_tool",
+                elapsed_ms,
+                output_tokens,
+                "aborting required round on a message item before any function call"
+            );
+        }
+        None => {
+            tracing::info!(
+                round,
+                reason = "message_before_tool",
+                elapsed_ms,
+                "aborting required round on a message item before any function call"
+            );
+        }
+    }
+}
+
+/// Generation id for one provider stream.
+///
+/// [`open`](Self::open) starts a round. [`retire`](Self::retire) invalidates it before the
+/// stream is dropped, so a late event checked with [`is_open`](Self::is_open) is ignored
+/// instead of being applied to the retry.
+struct StreamEpoch {
+    current: u64,
+}
+
+impl StreamEpoch {
+    fn new() -> Self {
+        Self { current: 0 }
+    }
+
+    fn open(&mut self) -> u64 {
+        self.current = self.current.wrapping_add(1);
+        self.current
+    }
+
+    fn retire(&mut self) {
+        self.current = self.current.wrapping_add(1);
+    }
+
+    fn is_open(&self, id: u64) -> bool {
+        self.current == id
     }
 }
 
@@ -3046,9 +3405,10 @@ fn build_request(
         }
     }
     req.tools = defs;
-    // Provider-run tools are offered every turn, like the client tool defs. They are not filtered
-    // by `allowed_tools` (that gates the *agent's* registry) — a provider that does not declare one
-    // refuses the turn at negotiation instead.
+    // Configured provider-run tools. `run_loop` then applies the turn allowlist: when
+    // `allowed_tools` is `Some`, only names in that set are kept, and `Some([])` clears
+    // them. `None` leaves this copy unchanged. A provider that does not declare a tool
+    // that remains still refuses the turn at negotiation.
     req.server_tools = config.server_tools.clone();
     req.messages = history.to_vec();
     if let Some(skeleton) = repo_skeleton {
@@ -3093,6 +3453,9 @@ struct TurnAccumulator {
     tool_calls: Vec<ToolCall>,
     by_id: HashMap<String, usize>,
     usage: Usage,
+    /// Set when a [`Event::Usage`] frame was actually observed. A zero token count is then
+    /// real; an unset flag means the provider had not reported usage yet.
+    saw_usage: bool,
     stop: Option<StopReason>,
 }
 
@@ -3130,6 +3493,7 @@ impl TurnAccumulator {
             Event::Notice(_) => Some(event),
             Event::ToolResultImages { .. } => Some(event),
             Event::Usage(u) => {
+                self.saw_usage = true;
                 self.usage = u; // providers emit one usage per turn; last wins
                 None
             }
@@ -3180,8 +3544,9 @@ mod tests {
     use async_trait::async_trait;
     use futures::stream;
     use lvz_protocol::{Capability, Tool, ToolError, ToolOutput};
+    use std::cell::RefCell;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, Once};
 
     #[test]
     fn oversized_image_is_omitted_whole() {
@@ -3370,12 +3735,174 @@ mod tests {
         out
     }
 
-    /// Thread-local tracing subscriber that records `lvz_agent` events as `"LEVEL target: fields"`.
-    /// Used with `#[tokio::test(flavor = "current_thread")]` so the spawned loop stays on this
-    /// thread and the capture sees the logs.
-    struct LogCapture {
-        lines: Arc<Mutex<Vec<String>>>,
+    struct CountTool {
+        name: &'static str,
+        calls: Arc<AtomicUsize>,
     }
+
+    #[async_trait]
+    impl Tool for CountTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn schema(&self) -> serde_json::Value {
+            json!({ "type": "object" })
+        }
+        async fn invoke(&self, _args: serde_json::Value) -> Result<ToolOutput, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::ok("ran"))
+        }
+    }
+
+    fn count_tool(name: &'static str, calls: Arc<AtomicUsize>) -> Arc<CountTool> {
+        Arc::new(CountTool { name, calls })
+    }
+
+    fn refusal_in(req: &ChatRequest) -> bool {
+        req.messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolResult { content, is_error: true, .. }
+                        if content.contains("not permitted in this context")
+                )
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn disallowed_tool_is_refused_before_invoke() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider =
+            ScriptedProvider::new(vec![tool_turn("c1", "counter", "{}"), end_turn("done")]);
+        let mut tools = ToolRegistry::new();
+        tools.register(count_tool("counter", calls.clone()));
+        tools.register(count_tool("read_file", Arc::new(AtomicUsize::new(0))));
+        let agent = Agent::new(provider.clone(), tools, AgentConfig::default());
+        let _events = collect(agent.run_seeded_with_tools(
+            vec![Message::user("say hello")],
+            Some(vec!["read_file".into()]),
+        ))
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a refused tool must not run"
+        );
+        let reqs = provider.requests.lock().unwrap();
+        assert!(
+            reqs.iter().any(refusal_in),
+            "expected an execution-time refusal, requests: {reqs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_allowlist_advertises_nothing_and_refuses_a_hallucinated_call() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider =
+            ScriptedProvider::new(vec![tool_turn("c1", "counter", "{}"), end_turn("done")]);
+        let mut tools = ToolRegistry::new();
+        tools.register(count_tool("counter", calls.clone()));
+        let agent = Agent::new(provider.clone(), tools, AgentConfig::default());
+        let _events = collect(
+            agent.run_seeded_with_tools(vec![Message::user("say hello")], Some(Vec::new())),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let reqs = provider.requests.lock().unwrap();
+        assert!(
+            reqs[0].tools.is_empty(),
+            "an empty allowlist must advertise no tools: {:?}",
+            reqs[0].tools
+        );
+        assert!(
+            reqs.iter().any(refusal_in),
+            "a hallucinated call must be refused: {reqs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_permitted_tool_still_runs() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider =
+            ScriptedProvider::new(vec![tool_turn("c1", "counter", "{}"), end_turn("done")]);
+        let mut tools = ToolRegistry::new();
+        tools.register(count_tool("counter", calls.clone()));
+        let agent = Agent::new(provider.clone(), tools, AgentConfig::default());
+        let _events = collect(agent.run_seeded_with_tools(
+            vec![Message::user("say hello")],
+            Some(vec!["counter".into()]),
+        ))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let reqs = provider.requests.lock().unwrap();
+        let ran = reqs.iter().any(|req| {
+            req.messages.iter().any(|message| {
+                message.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolResult { content, is_error: false, .. }
+                            if content.contains("ran")
+                    )
+                })
+            })
+        });
+        assert!(ran, "the permitted tool result should be in history");
+    }
+
+    #[tokio::test]
+    async fn server_tools_follow_the_turn_allowlist() {
+        let search = ServerTool::WebSearch {
+            max_uses: None,
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+        };
+        let configured = vec![search, ServerTool::CodeExecution];
+
+        async fn offered(configured: Vec<ServerTool>, allowed: Option<Vec<String>>) -> Vec<String> {
+            let provider = ScriptedProvider::new(vec![end_turn("ok")]);
+            let config = AgentConfig {
+                server_tools: configured,
+                ..AgentConfig::default()
+            };
+            let agent = Agent::new(provider.clone(), ToolRegistry::new(), config);
+            let _events =
+                collect(agent.run_seeded_with_tools(vec![Message::user("say hello")], allowed))
+                    .await;
+            let reqs = provider.requests.lock().unwrap();
+            assert_eq!(reqs.len(), 1, "expected a single provider request");
+            reqs[0]
+                .server_tools
+                .iter()
+                .map(ServerTool::tool_name)
+                .map(str::to_string)
+                .collect()
+        }
+
+        assert_eq!(
+            offered(configured.clone(), Some(Vec::new())).await,
+            Vec::<String>::new(),
+            "an empty allowlist removes provider-hosted tools"
+        );
+        assert_eq!(
+            offered(configured.clone(), Some(vec!["web_search".into()])).await,
+            vec!["web_search".to_string()]
+        );
+        assert_eq!(
+            offered(configured, None).await,
+            vec!["web_search".to_string(), "code_execution".to_string()],
+            "no allowlist keeps the configured server tools"
+        );
+    }
+
+    /// Records `lvz_agent` events as `"LEVEL target: fields"`.
+    ///
+    /// One process-wide subscriber is installed, and each test arms a thread-local buffer.
+    /// A fresh `set_default` per test registers another dispatcher and races the global
+    /// callsite interest cache, so parallel tests pick up or miss each other's lines.
+    /// `#[tokio::test(flavor = "current_thread")]` is still required: the agent loop is
+    /// spawned, and only that runtime polls it on this thread, where the buffer lives.
+    struct LogCapture;
 
     struct FieldDump(String);
 
@@ -3395,9 +3922,41 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static ACTIVE_LOGS: RefCell<Option<Arc<Mutex<Vec<String>>>>> = const { RefCell::new(None) };
+    }
+
+    /// Keeps this thread's buffer armed until drop, then restores whatever was armed before.
+    struct LogGuard {
+        previous: Option<Arc<Mutex<Vec<String>>>>,
+    }
+
+    impl Drop for LogGuard {
+        fn drop(&mut self) {
+            ACTIVE_LOGS.with(|slot| {
+                *slot.borrow_mut() = self.previous.take();
+            });
+        }
+    }
+
     impl tracing::Subscriber for LogCapture {
+        fn register_callsite(
+            &self,
+            metadata: &tracing::Metadata<'_>,
+        ) -> tracing::subscriber::Interest {
+            // `sometimes` re-checks `enabled` on every event, on the emitting thread.
+            // `always` and `never` are cached for the whole process, so one test's
+            // subscriber can hide or share another test's lines.
+            if metadata.target().starts_with("lvz_agent") {
+                tracing::subscriber::Interest::sometimes()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
+        }
+
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
             metadata.target().starts_with("lvz_agent")
+                && ACTIVE_LOGS.with(|slot| slot.borrow().is_some())
         }
 
         fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -3409,13 +3968,19 @@ mod tests {
         fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
+            if !event.metadata().target().starts_with("lvz_agent") {
+                return;
+            }
+            let Some(lines) = ACTIVE_LOGS.with(|slot| slot.borrow().clone()) else {
+                return;
+            };
             let mut dump = FieldDump(format!(
                 "{} {}:",
                 event.metadata().level(),
                 event.metadata().target()
             ));
             event.record(&mut dump);
-            self.lines.lock().unwrap().push(dump.0);
+            lines.lock().unwrap().push(dump.0);
         }
 
         fn enter(&self, _span: &tracing::span::Id) {}
@@ -3424,17 +3989,54 @@ mod tests {
     }
 
     impl LogCapture {
-        fn install() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<String>>>) {
-            let lines = Arc::new(Mutex::new(Vec::new()));
-            let guard = tracing::subscriber::set_default(LogCapture {
-                lines: lines.clone(),
+        fn ensure_global() {
+            static ONCE: Once = Once::new();
+            ONCE.call_once(|| {
+                tracing::subscriber::set_global_default(LogCapture)
+                    .expect("install the test log subscriber");
             });
-            (guard, lines)
         }
+
+        fn install() -> (LogGuard, Arc<Mutex<Vec<String>>>) {
+            Self::ensure_global();
+            // Heal a callsite that was first registered before this subscriber existed.
+            tracing::callsite::rebuild_interest_cache();
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let previous = ACTIVE_LOGS.with(|slot| slot.borrow_mut().replace(lines.clone()));
+            (LogGuard { previous }, lines)
+        }
+    }
+
+    /// Called at the start of `run_loop` in test builds so the subscriber exists
+    /// before any callsite in that function is registered.
+    pub(super) fn ensure_log_capture_subscriber() {
+        LogCapture::ensure_global();
     }
 
     fn joined_logs(lines: &Arc<Mutex<Vec<String>>>) -> String {
         lines.lock().unwrap().join("\n")
+    }
+
+    #[test]
+    fn log_capture_keeps_each_threads_lines() {
+        let (guard_a, logs_a) = LogCapture::install();
+        let logs_b = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let (guard_b, logs_b) = LogCapture::install();
+                tracing::info!(target: "lvz_agent", "from-b");
+                drop(guard_b);
+                logs_b
+            });
+            tracing::info!(target: "lvz_agent", "from-a");
+            handle.join().expect("capture thread")
+        });
+        drop(guard_a);
+        let dumped_a = joined_logs(&logs_a);
+        let dumped_b = joined_logs(&logs_b);
+        assert!(dumped_a.contains("from-a"), "{dumped_a}");
+        assert!(!dumped_a.contains("from-b"), "{dumped_a}");
+        assert!(dumped_b.contains("from-b"), "{dumped_b}");
+        assert!(!dumped_b.contains("from-a"), "{dumped_b}");
     }
 
     /// A provider whose stream yields one event then stalls forever (a hung/throttled connection).
@@ -4666,6 +5268,740 @@ mod tests {
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     }
 
+    fn truncated_round(output_tokens: u64) -> Vec<Event> {
+        vec![
+            Event::Thinking("long think".into()),
+            Event::TextDelta("RAMBLE".into()),
+            Event::Usage(Usage {
+                input_tokens: 10,
+                output_tokens,
+                ..Default::default()
+            }),
+            Event::Done(StopReason::Other("incomplete".into())),
+        ]
+    }
+
+    async fn first_error(
+        mut s: BoxStream<'static, Result<Event, AgentError>>,
+    ) -> (Vec<Event>, Option<String>) {
+        let mut events = Vec::new();
+        let mut err = None;
+        while let Some(e) = s.next().await {
+            match e {
+                Ok(ev) => events.push(ev),
+                Err(e) => {
+                    err.get_or_insert(e.to_string());
+                }
+            }
+        }
+        (events, err)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn truncated_error_names_the_budget_and_tokens_used() {
+        let provider = ScriptedProvider::new(vec![truncated_round(2048)]);
+        let config = AgentConfig {
+            max_tokens: 2048,
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(provider.clone(), registry_with_server_state(), config);
+        let (_, err) = first_error(agent.run("check atx_state of singil")).await;
+        let err = err.unwrap_or_default();
+        assert!(
+            err.contains("response incomplete (hit max_output_tokens) with no tool call"),
+            "{err}"
+        );
+        assert!(err.contains("stop=incomplete"), "{err}");
+        assert!(err.contains("output budget 2048 tokens"), "{err}");
+        assert!(err.contains("2048 output tokens used"), "{err}");
+        assert!(!err.contains("ended early"), "{err}");
+        // Off by default: exactly one call, no retry.
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn truncated_error_without_usage_says_the_stream_may_have_ended_early() {
+        let provider = ScriptedProvider::new(vec![vec![Event::Done(StopReason::Other(
+            "incomplete".into(),
+        ))]]);
+        let agent = Agent::new(
+            provider.clone(),
+            registry_with_server_state(),
+            AgentConfig::default(),
+        );
+        let (_, err) = first_error(agent.run("check atx_state of singil")).await;
+        let err = err.unwrap_or_default();
+        assert!(err.contains("0 output tokens used"), "{err}");
+        assert!(err.contains("the stream may have ended early"), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn truncation_retry_doubles_the_budget_and_keeps_required() {
+        let provider = ScriptedProvider::new(vec![
+            truncated_round(2048),
+            tool_turn("c1", "server_state", "{}"),
+            end_turn("켜져 있습니다."),
+        ]);
+        let config = AgentConfig {
+            max_tokens: 2048,
+            ..AgentConfig::default().with_truncation_retry(true)
+        };
+        let agent = Agent::new(provider.clone(), registry_with_server_state(), config);
+        let (events, err) = first_error(agent.run("신길동 PC 상태 알려줘")).await;
+        assert_eq!(err, None, "{events:?}");
+        let reqs = provider.requests.lock().unwrap().clone();
+        let budgets: Vec<u32> = reqs.iter().map(|r| r.max_tokens).collect();
+        assert_eq!(budgets, vec![2048, 4096, 4096]);
+        let choices = provider.tool_choices.lock().unwrap().clone();
+        assert_eq!(
+            choices,
+            vec![
+                Some(ToolChoice::Required),
+                Some(ToolChoice::Required),
+                Some(ToolChoice::Auto)
+            ],
+            "the re-asked round is still the first live-ops round"
+        );
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::TextDelta(t) if t.contains("RAMBLE"))));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::TextDelta(t) if t.contains("켜져"))));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn truncation_retry_is_bounded() {
+        let provider = ScriptedProvider::new(vec![
+            truncated_round(2048),
+            truncated_round(4096),
+            truncated_round(8192),
+            end_turn("never reached"),
+        ]);
+        let config = AgentConfig {
+            max_tokens: 2048,
+            ..AgentConfig::default().with_truncation_retry(true)
+        };
+        let agent = Agent::new(provider.clone(), registry_with_server_state(), config);
+        let (events, err) = first_error(agent.run("check atx_state of singil")).await;
+        let err = err.unwrap_or_default();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+        assert!(err.contains("output budget 8192 tokens"), "{err}");
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::TextDelta(t) if t.contains("RAMBLE"))));
+    }
+
+    fn history_has(req: &ChatRequest, needle: &str) -> bool {
+        req.messages.iter().any(|m| m.text().contains(needle))
+    }
+
+    fn shell_tool_turn(output_tokens: u64) -> Vec<Event> {
+        let mut events = tool_turn("c1", "shell", "{\"command\":\"echo x\"}");
+        events.insert(
+            events.len() - 1,
+            Event::Usage(Usage {
+                input_tokens: 20,
+                output_tokens,
+                ..Default::default()
+            }),
+        );
+        events
+    }
+
+    #[test]
+    fn stream_epoch_retire_rejects_the_aborted_round() {
+        let mut epoch = StreamEpoch::new();
+        let round = epoch.open();
+        assert!(epoch.is_open(round));
+        epoch.retire();
+        assert!(
+            !epoch.is_open(round),
+            "a late event from the aborted stream must not match"
+        );
+        let next = epoch.open();
+        assert!(epoch.is_open(next));
+        assert_ne!(round, next);
+    }
+
+    #[test]
+    fn required_tool_retry_defaults_off() {
+        assert!(!AgentConfig::default().required_tool_retry);
+        assert!(
+            AgentConfig::default()
+                .with_required_tool_retry(true)
+                .required_tool_retry
+        );
+    }
+
+    #[tokio::test]
+    async fn first_model_round_with_tools_is_required_and_the_next_is_auto() {
+        let provider = ScriptedProvider::new(vec![
+            shell_tool_turn(2),
+            vec![
+                Event::TextDelta("done".into()),
+                Event::Done(StopReason::EndTurn),
+            ],
+        ]);
+        let agent = Agent::new(
+            provider.clone(),
+            ToolRegistry::with_builtins(),
+            AgentConfig::default(),
+        );
+        let _ = collect(agent.run("echo hello")).await;
+        let choices = provider.tool_choices.lock().unwrap().clone();
+        assert_eq!(
+            choices,
+            vec![Some(ToolChoice::Required), Some(ToolChoice::Auto)],
+            "required only on the first model round: {choices:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_advertised_tools_do_not_send_required() {
+        let provider = ScriptedProvider::new(vec![end_turn("ok")]);
+        let agent = Agent::new(
+            provider.clone(),
+            ToolRegistry::new(),
+            AgentConfig::default(),
+        );
+        let _ = collect(agent.run("say hello")).await;
+        let choices = provider.tool_choices.lock().unwrap().clone();
+        assert_eq!(
+            choices.as_slice(),
+            &[None],
+            "an empty registry omits tool_choice: {choices:?}"
+        );
+
+        let provider = ScriptedProvider::new(vec![end_turn("ok")]);
+        let agent = Agent::new(
+            provider.clone(),
+            ToolRegistry::with_builtins(),
+            AgentConfig::default(),
+        );
+        let _ = collect(
+            agent.run_seeded_with_tools(vec![Message::user("say hello")], Some(Vec::new())),
+        )
+        .await;
+        let choices = provider.tool_choices.lock().unwrap().clone();
+        assert_eq!(
+            choices.as_slice(),
+            &[None],
+            "an empty grant omits tool_choice: {choices:?}"
+        );
+        let reqs = provider.requests.lock().unwrap();
+        assert!(
+            reqs[0].tools.is_empty(),
+            "the empty grant advertises nothing"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn required_tool_retry_asks_once_then_accepts_a_tool_call() {
+        let (_guard, logs) = LogCapture::install();
+        let provider = ScriptedProvider::new(vec![
+            vec![
+                Event::TextDelta("RAMBLE".into()),
+                Event::Usage(Usage {
+                    input_tokens: 10,
+                    output_tokens: 100,
+                    ..Default::default()
+                }),
+                Event::Done(StopReason::Other("incomplete".into())),
+            ],
+            shell_tool_turn(7),
+            vec![
+                Event::TextDelta("done".into()),
+                Event::Usage(Usage {
+                    input_tokens: 30,
+                    output_tokens: 3,
+                    ..Default::default()
+                }),
+                Event::Done(StopReason::EndTurn),
+            ],
+        ]);
+        let config = AgentConfig {
+            max_tokens: 2048,
+            ..AgentConfig::default().with_required_tool_retry(true)
+        };
+        let agent = Agent::new(provider.clone(), ToolRegistry::with_builtins(), config);
+        let (events, err) = first_error(agent.run("echo hello")).await;
+        assert_eq!(err, None, "{events:?}");
+        let reqs = provider.requests.lock().unwrap().clone();
+        let budgets: Vec<u32> = reqs.iter().map(|r| r.max_tokens).collect();
+        assert_eq!(
+            budgets,
+            vec![2048, 2048, 2048],
+            "the nudge retry keeps the budget"
+        );
+        let choices = provider.tool_choices.lock().unwrap().clone();
+        assert_eq!(
+            choices,
+            vec![
+                Some(ToolChoice::Required),
+                Some(ToolChoice::Required),
+                Some(ToolChoice::Auto)
+            ],
+            "the re-asked round stays required: {choices:?}"
+        );
+        assert!(
+            history_has(&reqs[1], REQUIRED_TOOL_NUDGE),
+            "the retry request carries the nudge"
+        );
+        assert!(
+            reqs.iter().all(|r| !history_has(r, "RAMBLE")),
+            "truncated prose is not stored"
+        );
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::TextDelta(t) if t.contains("RAMBLE"))));
+        let usage = events.iter().find_map(|e| match e {
+            Event::Usage(u) => Some(*u),
+            _ => None,
+        });
+        let usage = usage.expect("summed usage");
+        assert_eq!(usage.input_tokens, 60, "both attempts plus the answer");
+        assert_eq!(usage.output_tokens, 110, "both attempts plus the answer");
+        let dumped = joined_logs(&logs);
+        assert!(
+            dumped.contains("re-asking for one tool call"),
+            "distinct retry log: {dumped}"
+        );
+        assert!(dumped.contains("retry=1"), "retry=1: {dumped}");
+        assert!(
+            !dumped.contains("not accepting as the answer"),
+            "a successful retry is not the failure path: {dumped}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn required_tool_retry_is_bounded_to_one() {
+        let (_guard, logs) = LogCapture::install();
+        let provider = ScriptedProvider::new(vec![
+            truncated_round(100),
+            truncated_round(100),
+            shell_tool_turn(1),
+        ]);
+        let config = AgentConfig {
+            max_tokens: 2048,
+            ..AgentConfig::default().with_required_tool_retry(true)
+        };
+        let agent = Agent::new(provider.clone(), ToolRegistry::with_builtins(), config);
+        let (events, err) = first_error(agent.run("echo hello")).await;
+        let err = err.unwrap_or_default();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert!(err.contains("output budget 2048 tokens"), "{err}");
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::TextDelta(t) if t.contains("RAMBLE"))));
+        let reqs = provider.requests.lock().unwrap();
+        assert!(history_has(&reqs[1], REQUIRED_TOOL_NUDGE));
+        assert!(reqs.iter().all(|r| !history_has(r, "RAMBLE")));
+        assert_eq!(reqs[1].tool_choice, Some(ToolChoice::Required));
+        assert_eq!(reqs[1].max_tokens, 2048);
+        let dumped = joined_logs(&logs);
+        assert!(dumped.contains("retry=1"), "{dumped}");
+        assert!(dumped.contains("required_retries=1"), "{dumped}");
+        assert!(dumped.contains("not accepting as the answer"), "{dumped}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn required_tool_retry_off_keeps_the_truncated_error() {
+        let (_guard, logs) = LogCapture::install();
+        let provider = ScriptedProvider::new(vec![truncated_round(100), shell_tool_turn(1)]);
+        let config = AgentConfig {
+            max_tokens: 2048,
+            ..AgentConfig::default()
+        };
+        assert!(!config.required_tool_retry);
+        let agent = Agent::new(provider.clone(), ToolRegistry::with_builtins(), config);
+        let (_, err) = first_error(agent.run("echo hello")).await;
+        let err = err.unwrap_or_default();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            err.contains("response incomplete (hit max_output_tokens) with no tool call"),
+            "{err}"
+        );
+        let dumped = joined_logs(&logs);
+        assert!(dumped.contains("required_retries=0"), "{dumped}");
+        assert!(dumped.contains("not accepting as the answer"), "{dumped}");
+        assert!(
+            !dumped.contains("re-asking for one tool call"),
+            "flag off does not nudge: {dumped}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn required_tool_retry_does_not_fire_on_an_auto_round() {
+        let (_guard, logs) = LogCapture::install();
+        let provider = ScriptedProvider::new(vec![
+            shell_tool_turn(2),
+            truncated_round(50),
+            end_turn("never reached"),
+        ]);
+        let config = AgentConfig::default().with_required_tool_retry(true);
+        let agent = Agent::new(provider.clone(), ToolRegistry::with_builtins(), config);
+        let (events, err) = first_error(agent.run("echo hello")).await;
+        let err = err.unwrap_or_default();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert!(err.contains("with no tool call"), "{err}");
+        let choices = provider.tool_choices.lock().unwrap().clone();
+        assert_eq!(
+            choices,
+            vec![Some(ToolChoice::Required), Some(ToolChoice::Auto)]
+        );
+        let reqs = provider.requests.lock().unwrap();
+        assert!(
+            reqs.iter().all(|r| !history_has(r, REQUIRED_TOOL_NUDGE)),
+            "an auto truncation is not nudged"
+        );
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::TextDelta(t) if t.contains("never reached"))));
+        let dumped = joined_logs(&logs);
+        assert!(dumped.contains("required_retries=0"), "{dumped}");
+        assert!(!dumped.contains("re-asking for one tool call"), "{dumped}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn required_tool_retry_and_truncation_retry_double_on_the_same_reask() {
+        let provider = ScriptedProvider::new(vec![
+            truncated_round(100),
+            shell_tool_turn(7),
+            end_turn("done"),
+        ]);
+        let config = AgentConfig {
+            max_tokens: 2048,
+            ..AgentConfig::default()
+                .with_required_tool_retry(true)
+                .with_truncation_retry(true)
+        };
+        let agent = Agent::new(provider.clone(), ToolRegistry::with_builtins(), config);
+        let (events, err) = first_error(agent.run("echo hello")).await;
+        assert_eq!(err, None, "{events:?}");
+        let reqs = provider.requests.lock().unwrap().clone();
+        let budgets: Vec<u32> = reqs.iter().map(|r| r.max_tokens).collect();
+        assert_eq!(
+            budgets,
+            vec![2048, 4096, 4096],
+            "the nudge re-ask is also the first budget double"
+        );
+        let choices = provider.tool_choices.lock().unwrap().clone();
+        assert_eq!(
+            choices,
+            vec![
+                Some(ToolChoice::Required),
+                Some(ToolChoice::Required),
+                Some(ToolChoice::Auto)
+            ]
+        );
+        assert!(history_has(&reqs[1], REQUIRED_TOOL_NUDGE));
+        assert!(reqs.iter().all(|r| !history_has(r, "RAMBLE")));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn required_tool_retry_spent_then_truncation_retry_continues_without_a_second_nudge() {
+        let (_guard, logs) = LogCapture::install();
+        let provider = ScriptedProvider::new(vec![
+            truncated_round(100),
+            truncated_round(100),
+            truncated_round(100),
+            end_turn("never reached"),
+        ]);
+        let config = AgentConfig {
+            max_tokens: 2048,
+            ..AgentConfig::default()
+                .with_required_tool_retry(true)
+                .with_truncation_retry(true)
+        };
+        let agent = Agent::new(provider.clone(), ToolRegistry::with_builtins(), config);
+        let (events, err) = first_error(agent.run("echo hello")).await;
+        let err = err.unwrap_or_default();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+        assert!(err.contains("output budget 8192 tokens"), "{err}");
+        let reqs = provider.requests.lock().unwrap();
+        let budgets: Vec<u32> = reqs.iter().map(|r| r.max_tokens).collect();
+        assert_eq!(budgets, vec![2048, 4096, 8192]);
+        let nudges = reqs
+            .iter()
+            .filter(|r| history_has(r, REQUIRED_TOOL_NUDGE))
+            .count();
+        assert_eq!(
+            nudges, 2,
+            "the nudge is on the second and third requests only"
+        );
+        assert_eq!(
+            reqs[2]
+                .messages
+                .iter()
+                .filter(|m| m.text().contains(REQUIRED_TOOL_NUDGE))
+                .count(),
+            1,
+            "truncation retry does not append a second nudge"
+        );
+        assert!(reqs.iter().all(|r| !history_has(r, "RAMBLE")));
+        assert!(reqs
+            .iter()
+            .all(|r| r.tool_choice == Some(ToolChoice::Required)));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::TextDelta(t) if t.contains("never reached"))));
+        let dumped = joined_logs(&logs);
+        assert_eq!(
+            dumped.matches("re-asking for one tool call").count(),
+            1,
+            "{dumped}"
+        );
+        assert!(
+            dumped.contains("re-asking with a larger output budget"),
+            "the second re-ask is the plain truncation retry: {dumped}"
+        );
+        assert!(dumped.contains("required_retries=1"), "{dumped}");
+    }
+
+    #[tokio::test]
+    async fn required_tool_retry_stays_on_the_primary_model() {
+        let primary = ScriptedProvider::new(vec![
+            truncated_round(100),
+            shell_tool_turn(2),
+            end_turn("primary answer"),
+        ]);
+        let fallback = ScriptedProvider::new(vec![end_turn("fallback answer")]);
+        let config = AgentConfig::default().with_required_tool_retry(true);
+        let agent = Agent::new(primary.clone(), ToolRegistry::with_builtins(), config)
+            .with_fallbacks(
+                vec![(fallback.clone(), "backup".into())],
+                Duration::from_secs(60),
+            );
+        let events = collect(agent.run("echo hello")).await;
+        assert_eq!(primary.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(fallback.calls.load(Ordering::SeqCst), 0);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::TextDelta(t) if t.contains("primary answer"))));
+    }
+
+    #[tokio::test]
+    async fn required_tool_retry_consumes_a_max_step() {
+        let provider = ScriptedProvider::new(vec![truncated_round(100), shell_tool_turn(2)]);
+        let config = AgentConfig {
+            max_steps: 1,
+            ..AgentConfig::default().with_required_tool_retry(true)
+        };
+        let agent = Agent::new(provider.clone(), ToolRegistry::with_builtins(), config);
+        let (events, err) = first_error(agent.run("echo hello")).await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::Done(StopReason::Other(s)) if s == "max_steps")));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::TextDelta(t) if t.contains("RAMBLE"))));
+    }
+
+    fn early_message_round(output_tokens: Option<u64>) -> Vec<Event> {
+        let mut events = vec![
+            Event::Thinking("hmm".into()),
+            Event::TextDelta("SECRET_PROSE".into()),
+        ];
+        if let Some(output_tokens) = output_tokens {
+            events.push(Event::Usage(Usage {
+                input_tokens: 11,
+                output_tokens,
+                ..Default::default()
+            }));
+        }
+        events.push(Event::Done(StopReason::Other(
+            StopReason::MESSAGE_BEFORE_TOOL.into(),
+        )));
+        events
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn required_round_aborts_on_message_and_reasks_once() {
+        let (_guard, logs) = LogCapture::install();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut first = early_message_round(Some(17));
+        first.extend([
+            Event::ToolUseStart {
+                id: "late".into(),
+                name: "server_state".into(),
+            },
+            Event::ToolUseDelta {
+                id: "late".into(),
+                json: "{}".into(),
+            },
+            Event::ToolUseEnd { id: "late".into() },
+        ]);
+        let provider = ScriptedProvider::new(vec![
+            first,
+            tool_turn("c1", "server_state", "{}"),
+            end_turn("done"),
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(count_tool("server_state", calls.clone()));
+        let config = AgentConfig {
+            max_tokens: 2048,
+            ..AgentConfig::default().with_required_tool_retry(true)
+        };
+        let agent = Agent::new(provider.clone(), tools, config);
+        let (events, err) = first_error(agent.run("check state")).await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the aborted stream's late tool must not run, and the retry runs once"
+        );
+        let reqs = provider.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        assert!(
+            reqs[0].abort_message_before_tool,
+            "the first required round is armed"
+        );
+        assert!(
+            !reqs[1].abort_message_before_tool,
+            "the re-ask is not armed again"
+        );
+        assert!(!reqs[2].abort_message_before_tool);
+        assert_eq!(reqs[0].tool_choice, Some(ToolChoice::Required));
+        assert_eq!(reqs[1].tool_choice, Some(ToolChoice::Required));
+        assert_eq!(reqs[2].tool_choice, Some(ToolChoice::Auto));
+        assert!(history_has(&reqs[1], REQUIRED_TOOL_NUDGE));
+        assert!(reqs.iter().all(|r| !history_has(r, "SECRET_PROSE")));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::TextDelta(t) if t.contains("SECRET_PROSE"))));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::TextDelta(t) if t == "done")));
+        let dumped = joined_logs(&logs);
+        let abort = dumped
+            .lines()
+            .find(|line| line.contains("reason=message_before_tool"))
+            .unwrap_or_else(|| panic!("missing abort log: {dumped}"));
+        assert!(abort.contains("round=1"), "{abort}");
+        assert!(abort.contains("elapsed_ms="), "{abort}");
+        assert!(abort.contains("output_tokens=17"), "{abort}");
+        assert!(!abort.contains("SECRET_PROSE"), "{abort}");
+        assert!(!dumped.contains("SECRET_PROSE"), "{dumped}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn message_abort_uses_the_single_retry_then_falls_back() {
+        let (_guard, logs) = LogCapture::install();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = ScriptedProvider::new(vec![
+            early_message_round(None),
+            truncated_round(80),
+            tool_turn("c1", "server_state", "{}"),
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(count_tool("server_state", calls.clone()));
+        let config = AgentConfig {
+            max_tokens: 2048,
+            ..AgentConfig::default().with_required_tool_retry(true)
+        };
+        let agent = Agent::new(provider.clone(), tools, config);
+        let (events, err) = first_error(agent.run("check state")).await;
+        let err = err.unwrap_or_default();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no tool runs");
+        assert!(
+            err.contains("response incomplete (hit max_output_tokens) with no tool call"),
+            "{err}"
+        );
+        let reqs = provider.requests.lock().unwrap();
+        assert!(reqs[0].abort_message_before_tool);
+        assert!(
+            !reqs[1].abort_message_before_tool,
+            "the retry is not aborted early"
+        );
+        assert_eq!(reqs[1].tool_choice, Some(ToolChoice::Required));
+        assert!(history_has(&reqs[1], REQUIRED_TOOL_NUDGE));
+        assert!(reqs.iter().all(|r| !history_has(r, "SECRET_PROSE")));
+        assert!(reqs.iter().all(|r| !history_has(r, "RAMBLE")));
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            Event::TextDelta(t) if t.contains("SECRET_PROSE") || t.contains("RAMBLE")
+        )));
+        let lines = logs.lock().unwrap().clone();
+        let aborts: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("reason=message_before_tool"))
+            .collect();
+        assert_eq!(aborts.len(), 1, "{lines:?}");
+        assert!(
+            !aborts[0].contains("output_tokens"),
+            "usage was not reported: {}",
+            aborts[0]
+        );
+        assert!(!aborts[0].contains("SECRET_PROSE"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn message_abort_and_truncation_retry_share_one_reask() {
+        let provider = ScriptedProvider::new(vec![
+            early_message_round(Some(4)),
+            tool_turn("c1", "shell", "{\"command\":\"echo x\"}"),
+            end_turn("done"),
+        ]);
+        let config = AgentConfig {
+            max_tokens: 2048,
+            ..AgentConfig::default()
+                .with_required_tool_retry(true)
+                .with_truncation_retry(true)
+        };
+        let agent = Agent::new(provider.clone(), ToolRegistry::with_builtins(), config);
+        let (events, err) = first_error(agent.run("echo hello")).await;
+        assert_eq!(err, None, "{events:?}");
+        let reqs = provider.requests.lock().unwrap();
+        let budgets: Vec<u32> = reqs.iter().map(|r| r.max_tokens).collect();
+        assert_eq!(budgets, vec![2048, 4096, 4096]);
+        assert!(reqs[0].abort_message_before_tool);
+        assert!(!reqs[1].abort_message_before_tool);
+        assert_eq!(reqs[1].tool_choice, Some(ToolChoice::Required));
+        assert!(history_has(&reqs[1], REQUIRED_TOOL_NUDGE));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn required_tool_retry_off_does_not_arm_message_abort() {
+        let (_guard, logs) = LogCapture::install();
+        let provider =
+            ScriptedProvider::new(vec![truncated_round(100), tool_turn("c1", "shell", "{}")]);
+        let config = AgentConfig {
+            max_tokens: 2048,
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(provider.clone(), ToolRegistry::with_builtins(), config);
+        let (_, err) = first_error(agent.run("echo hello")).await;
+        assert!(err.is_some());
+        let reqs = provider.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(!reqs[0].abort_message_before_tool);
+        assert!(!joined_logs(&logs).contains("reason=message_before_tool"));
+    }
+
+    #[test]
+    fn next_truncation_budget_is_off_bounded_and_capped() {
+        assert_eq!(next_truncation_budget(false, 0, 2048), None);
+        assert_eq!(next_truncation_budget(true, 0, 2048), Some(4096));
+        assert_eq!(next_truncation_budget(true, 1, 4096), Some(8192));
+        assert_eq!(
+            next_truncation_budget(true, MAX_TRUNCATION_RETRIES, 4096),
+            None
+        );
+        assert_eq!(
+            next_truncation_budget(true, 0, 12_000),
+            Some(TRUNCATION_RETRY_CEILING)
+        );
+        assert_eq!(
+            next_truncation_budget(true, 0, TRUNCATION_RETRY_CEILING),
+            None
+        );
+        assert_eq!(next_truncation_budget(true, 0, 0), Some(1));
+    }
+
     #[tokio::test]
     async fn live_ops_does_not_retry_a_coding_question() {
         let provider = ScriptedProvider::new(vec![vec![
@@ -4684,7 +6020,11 @@ mod tests {
             "no live-ops tools advertised, so a status question is not retried"
         );
         let choices = provider.tool_choices.lock().unwrap().clone();
-        assert_eq!(choices.as_slice(), &[Some(ToolChoice::Auto)]);
+        assert_eq!(
+            choices.as_slice(),
+            &[Some(ToolChoice::Required)],
+            "tools are offered, so the first round is required even when it is not a live-ops ask"
+        );
     }
 
     #[tokio::test]
