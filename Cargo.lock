@@ -1751,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-anthropic"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1779,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-claude-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-google"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1817,7 +1817,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-gw-a2a"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1832,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-gw-acp"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1844,7 +1844,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-gw-cron"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1875,7 +1875,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-gw-matrix"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1913,7 +1913,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-gw-slack"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -1929,7 +1929,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-gw-tui"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "crossterm",
@@ -1945,7 +1945,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-legion"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1959,7 +1959,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-mcp"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -2029,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-tune"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "lvz-protocol",
  "serde",

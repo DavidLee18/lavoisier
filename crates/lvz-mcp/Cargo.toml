@@ -1,6 +1,6 @@
 [package]
 name = "lvz-mcp"
-version = "0.1.1"
+version = "0.2.0"
 description = "Model Context Protocol (MCP) client for Lavoisier: connect to external MCP servers (stdio or HTTP) and expose their tools as Lavoisier tools."
 edition.workspace = true
 rust-version.workspace = true
