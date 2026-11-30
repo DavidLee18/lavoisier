@@ -199,6 +199,11 @@ pub struct AgentSection {
     pub persona: Option<PathBuf>,
     pub system: Option<String>,
     pub require_edit: Option<bool>,
+    /// Re-ask a round that ended truncated with no tool call (see `--truncation-retry`).
+    pub truncation_retry: Option<bool>,
+    /// One nudge retry when a `required` round ends truncated with no tool call
+    /// (see `--required-tool-retry`).
+    pub required_tool_retry: Option<bool>,
     pub verify_and_fix: Option<bool>,
     pub verify_cmd: Option<String>,
 }
@@ -324,13 +329,17 @@ pub struct GatewaySection {
     /// (comma-separated) takes precedence.
     pub matrix_allowed_rooms: Option<Vec<String>>,
     /// Per-room tool permissions: `room_id` → the tool names permitted in that room. A room absent
-    /// from the map is unconstrained. Intersected with a listed member's `matrix_user_tools` entry.
+    /// from the map is unconstrained on the Matrix path. Intersected with a listed member's
+    /// `matrix_user_tools` entry. The HTTP and WebSocket gateways read this map too and fail
+    /// closed: no matching entry means no tools, and a turn without a sender is granted none.
     pub matrix_room_tools: Option<HashMap<String, Vec<String>>>,
     /// Per-member tool permissions: `user_id` → the tool names permitted to that member.
     ///
     /// When this map is non-empty, a sender absent from it is granted no tools (fail closed),
     /// including in a room with no `matrix_room_tools` entry. When it is empty or absent, members
-    /// stay unconstrained and only the room map applies. A listed member is intersected with
+    /// stay unconstrained on the Matrix path and only the room map applies. The HTTP and
+    /// WebSocket gateways read this map too: with no sender, or with no applicable entry, the
+    /// turn is granted no tools. A listed member is intersected with
     /// `matrix_room_tools` when the room is also listed. Scheduled jobs do not consult this map.
     pub matrix_user_tools: Option<HashMap<String, Vec<String>>>,
     /// The Matrix "home" room that receives the shutdown notice on SIGTERM / Ctrl-C. The
@@ -434,6 +443,8 @@ impl Config {
         // Boolean accuracy levers: the file can turn them on; an explicit `--flag` also turns
         // them on, so OR is the correct merge (neither can force-disable the other).
         cli.require_edit |= self.agent.require_edit.unwrap_or(false);
+        cli.truncation_retry |= self.agent.truncation_retry.unwrap_or(false);
+        cli.required_tool_retry |= self.agent.required_tool_retry.unwrap_or(false);
         cli.verify_and_fix |= self.agent.verify_and_fix.unwrap_or(false);
 
         // [gateway]
@@ -570,6 +581,8 @@ mod tests {
             [agent]
             compact_after = 50000
             require_edit = true
+            truncation_retry = true
+            required_tool_retry = true
 
             [memory]
             store = "file"
@@ -585,6 +598,8 @@ mod tests {
         assert_eq!(cfg.provider.provider, Some(ProviderKind::Anthropic));
         assert_eq!(cfg.agent.compact_after, Some(50000));
         assert_eq!(cfg.agent.require_edit, Some(true));
+        assert_eq!(cfg.agent.truncation_retry, Some(true));
+        assert_eq!(cfg.agent.required_tool_retry, Some(true));
         assert_eq!(cfg.memory.store, Some(StoreKind::File));
         assert_eq!(
             cfg.gateway.api_keys.as_deref(),
@@ -592,6 +607,33 @@ mod tests {
         );
 
         assert!(toml::from_str::<Config>("[agent]\nnonsense = 1\n").is_err());
+    }
+
+    #[test]
+    fn required_tool_retry_defaults_false_and_round_trips() {
+        use clap::Parser;
+        let absent: Config = toml::from_str("[agent]\nmax_steps = 4\n").unwrap();
+        assert_eq!(absent.agent.required_tool_retry, None);
+        let mut cli = Cli::parse_from(["lav"]);
+        absent.apply_to(&mut cli);
+        assert!(
+            !cli.required_tool_retry,
+            "a missing key leaves the flag off"
+        );
+
+        let cfg: Config = toml::from_str("[agent]\nrequired_tool_retry = true\n").unwrap();
+        assert_eq!(cfg.agent.required_tool_retry, Some(true));
+        let mut cli = Cli::parse_from(["lav"]);
+        cfg.apply_to(&mut cli);
+        assert!(cli.required_tool_retry);
+
+        let mut cli = Cli::parse_from(["lav", "--required-tool-retry"]);
+        absent.apply_to(&mut cli);
+        assert!(
+            cli.required_tool_retry,
+            "an explicit flag stays on when the file omits the key"
+        );
+        assert!(toml::from_str::<Config>("[agent]\nrequired_tool_retrie = true\n").is_err());
     }
 
     #[test]
