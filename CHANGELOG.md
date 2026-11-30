@@ -5,6 +5,8 @@ Notable changes to Lavoisier. Older release notes are in the git history and in
 
 ## [Unreleased]
 
+The root workspace pins at the start of this stack were `lvz-tools` 0.1.3 and `lvz-memory` 0.3.3, the versions crates.io already served. Later notes below record the 0.18.17–0.18.20 bumps on main.
+
 ### Confirm gate
 
 - `[confirm]` with no rules leaves tool calls unchanged. A listed rule holds a chat-origin call, stores it, and emits SSE `confirm_required`. `Origin::Schedule` is exempt.
@@ -22,13 +24,6 @@ Notable changes to Lavoisier. Older release notes are in the git history and in
 - `POST /v1/jobs/{id}` with `Prefer: respond-async` returns `202` and `{attempt, status_url}`. `GET /v1/jobs/{id}/attempts/{key}` answers `running`, `done`, `failed`, or `lost` without holding the connection. `DELETE` cancels that attempt's work token.
 - Without the header the SSE stream is unchanged.
 - When `--serve-jobs` is on, attempts are written under `<memory path>/attempts`. A `running` row read at startup is `lost`.
-
-### Crate version bumps for crates.io
-
-- `lvz-tools` 0.1.2 → 0.1.3 picks up the `ToolOutput.accepted` field added in `lvz-protocol` 0.1.10, so a publish no longer verifies against the old 0.1.2 sources.
-- `lvz-memory` 0.3.2 → 0.3.3 picks up the switch to `Agent::run_in_session`.
-
-The root workspace pins are `lvz-tools` 0.1.3 and `lvz-memory` 0.3.3, the same versions crates.io already serves. This stack starts from that reconcile.
 
 ### Detached turns
 
@@ -55,8 +50,113 @@ The root workspace pins are `lvz-tools` 0.1.3 and `lvz-memory` 0.3.3, the same v
 
 - `tools_for` / `effective_tools` live in `lvz-protocol` and are re-exported by `lvz-tools`. The Matrix gateway and `POST /v1/turns` call that one function. The HTTP gateway does not depend on `lvz-tools`, so it does not pull the context engine in.
 - When `[gateway.matrix_room_tools]` or `matrix_user_tools` is non-empty, `/v1/turns` always applies them. A turn with `context` gets that grant. A turn without `context` gets no tools. Empty maps leave the full registry. `POST /v1/jobs/{id}` is unchanged.
+- After merging main, `/v1/turns` follows the 0.18.18 rule: `ToolPolicy::closed_tools_for` always sets a concrete allowlist, an empty policy grants no tools, and `sender` is the principal. `context` is still attached. Matrix `tools_for` is unchanged (`None` means the full catalogue).
 
 `lvz-tools` 0.1.2 → 0.1.3. `lvz-memory` 0.3.2 → 0.3.3.
+
+## [0.18.20] — 2026-11-29
+
+### Abort a required Responses round on the first message item (HOLD APPLY)
+
+- With `--required-tool-retry` / `[agent] required_tool_retry` already on, an xAI Responses
+  round sent with `tool_choice=required` is cancelled as soon as the stream yields a
+  `message` output item (`response.output_item.added`, or the first `output_text.delta` if
+  that frame arrives first) before any `function_call`. The SSE body is dropped. The partial
+  message is not shown and not stored. The existing one-shot nudge re-asks immediately, still
+  with `tool_choice=required`, and that re-ask counts against `MAX_REQUIRED_TOOL_RETRIES`.
+- `reasoning` items do not cancel the round. A `function_call` that arrives first is left
+  alone, including a message that follows it.
+- The re-ask is not armed. If it also starts with a message, the stream runs to completion
+  and the existing end-of-round rules apply: no second nudge, no loop. After the nudge is
+  spent, truncation retry (when that flag is also on) is unchanged.
+- No new flag. The early cancel is the same retry, moved earlier, so the default stays off
+  and a stream is not cancelled unless required-tool retry is already enabled. The arming bit
+  on the internal request is not sent on the xAI wire.
+- An `info` line records `round`, `reason=message_before_tool`, `elapsed_ms`, and
+  `output_tokens` when the provider had already reported usage. It does not include message
+  text.
+- These crate versions are **not tagged or published** by this PR.
+
+`lavoisier` 0.18.19 → 0.18.20. `lvz-protocol` 0.1.11 → 0.1.12. `lvz-xai` 0.1.4 → 0.1.5.
+`lvz-agent` 0.1.18 → 0.1.19. Not tagged or published in this change.
+
+## [0.18.19] — 2026-11-29
+
+### Required first round, and a nudge when that round ends with no tool call (HOLD APPLY)
+
+- The first model round of every turn that advertises at least one tool sends
+  `tool_choice=required`. Later rounds in the turn stay `tool_choice=auto`, so a prose answer
+  is still possible. A round with no advertised tools keeps today's choice: the field is
+  omitted for an empty grant, and the live-ops summary round still sends `none`. This is
+  always on. Live-ops still caps tool-capable calls at `MAX_LIVE_OPS_ROUNDS` and then
+  summarises. A re-asked truncated round does not advance that count.
+- New, off by default: `--required-tool-retry` / `[agent] required_tool_retry = true`. When a
+  round whose tool choice was `required` ends `incomplete` or at `max_tokens` with no tool
+  call, the truncated prose is dropped (never shown, not stored), one user nudge asks for
+  exactly one tool call, and the same round is asked again at the same budget with
+  `tool_choice=required`. At most once per turn (`MAX_REQUIRED_TOOL_RETRIES`).
+- Precedence with `--truncation-retry`: the nudge runs first. If truncation retry can still
+  double the budget, that double is applied on the same re-ask (one step, both effects, still
+  capped at 16384 and at most two doubles). After the nudge is spent, further truncated rounds
+  follow truncation retry alone — budget doubles, no second nudge — and then the turn fails
+  with the same `response incomplete (hit max_output_tokens) with no tool call` error. The
+  failure log adds `required_retries=`. An `auto` round is unchanged. With the flag off, a
+  truncated required round still fails on the first attempt.
+- Engines before this release refuse the key (`deny_unknown_fields`): set
+  `[agent] required_tool_retry = true` only together with an image built from this change.
+- These crate versions are **not tagged or published** by this PR.
+
+`lavoisier` 0.18.18 → 0.18.19. `lvz-agent` 0.1.17 → 0.1.18. Not tagged or published in this change.
+
+## [0.18.18] — 2026-11-28
+
+### R1: HTTP tool permissions
+
+- `POST /v1/turns` and every text frame on `GET /v1/ws` accept two new fields: `sender`
+  (the principal the caller attributes the turn to) and `allowed_tools` (a caller-side
+  list that can only narrow the server policy). Unknown keys are still accepted.
+- The HTTP and WebSocket gateways never run a turn with the full tool set. Every turn is
+  submitted with `allowed_tools: Some(...)`. A request without `sender` — absent, null,
+  empty, whitespace-only, or longer than 255 bytes — gets no tools. A room and member the
+  configured maps do not constrain also gets no tools.
+- The grant is the intersection of `[gateway.matrix_room_tools]` and
+  `[gateway.matrix_user_tools]` (the same maps the Matrix gateway uses, read for `--serve`
+  even when Matrix is off), then intersected again with `allowed_tools` when the caller
+  sends that list. The caller cannot widen the server policy. `[]` means no tools.
+- Provider-hosted server tools (`web_search`, `web_fetch`, `code_execution`, `x_search`,
+  `collections_search`, `url_context`) are now subject to `allowed_tools`. `Some([])`
+  removes them from the provider request. `None` (other gateways, and the agent when no
+  allowlist is set) keeps today's behaviour.
+- A client that sends no `sender` (for example an older endpoint) will therefore get no
+  tools. Matrix behaviour is unchanged: `tools_for` still returns `None` when neither map
+  applies, which means the full catalogue on that path only.
+- These crate versions are **not tagged or published** by this PR.
+
+`lavoisier` 0.18.17 → 0.18.18. `lvz-protocol` 0.1.10 → 0.1.11. `lvz-gw-http` 0.1.2 → 0.1.3.
+`lvz-gw-matrix` 0.7.6 → 0.7.7. `lvz-agent` 0.1.16 → 0.1.17. Not tagged or published in this change.
+
+## [0.18.17] — 2026-11-28
+
+### Truncated rounds with no tool call (HOLD APPLY)
+
+- The error for a round that ends `incomplete` or at `max_tokens` with no tool call now names
+  the stop, the output budget sent, and the output tokens the provider reported. The old prefix
+  `response incomplete (hit max_output_tokens) with no tool call` is kept, so existing matchers
+  still match. With no usage reported it adds `the stream may have ended early`. On
+  `xai-responses` / grok-4.3, `max_output_tokens` caps visible output only (reasoning and
+  function-call tokens do not count), and `Usage.output_tokens` is the provider total including
+  reasoning, so tokens used can exceed the budget without the cap being spent.
+  `response.incomplete` can also come from `max_time_limit` or `max_prompt_tokens`.
+- New, off by default: `--truncation-retry` / `[agent] truncation_retry = true`. Such a round is
+  asked again with its output budget doubled, at most twice per turn and never above 16384. The
+  truncated prose is dropped. A re-asked round still counts as the first live-ops round, so it
+  keeps `tool_choice = required`. Engines before this release refuse the key
+  (`deny_unknown_fields`): set it only with an image built from this change.
+- No change when the flag is off apart from the error text. CLI default `max_tokens` stays 2048.
+- GitHub release retries when a hosted macOS arm64 runner is not acquired (see
+  `.github/workflows/release-retry.yml`).
+
+`lavoisier` 0.18.16 → 0.18.17. `lvz-agent` 0.1.15 → 0.1.16. Not tagged in this change.
 
 ## [0.18.16] — 2026-11-25
 
@@ -79,6 +179,13 @@ The root workspace pins are `lvz-tools` 0.1.3 and `lvz-memory` 0.3.3, the same v
 - The table is one `Mutex`. It is not held across `.await`. The cap check and the insert
   share that critical section. A row is removed once its terminal value has been copied
   into the user message, so a finished id does not stay in the map.
+
+### Crate version bumps for crates.io
+
+- `lvz-tools` 0.1.2 → 0.1.3 picks up the `ToolOutput.accepted` field added in `lvz-protocol` 0.1.10, so a publish no longer verifies against the old 0.1.2 sources.
+- `lvz-memory` 0.3.2 → 0.3.3 picks up the switch to `Agent::run_in_session`.
+
+`lvz-tools` 0.1.2 → 0.1.3. `lvz-memory` 0.3.2 → 0.3.3.
 
 `lavoisier` 0.18.15 → 0.18.16. `lvz-protocol` 0.1.9 → 0.1.10. `lvz-agent` 0.1.14 → 0.1.15.
 Not tagged in this change. HOLD APPLY.

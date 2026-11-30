@@ -35,7 +35,7 @@ use lvz_memory::SessionAgent;
 use lvz_protocol::{
     AgentHandle, BatchProvider, ChatRequest, CostWeights, Deliberator, Event, Gateway, Knobs,
     Message, Outcome, Provider, ServerTool, TaskContext, TaskTelemetry, TelemetrySink,
-    ThinkingLevel, Tuner,
+    ThinkingLevel, ToolPolicy, Tuner,
 };
 use lvz_schedule::{
     ScheduleJob, ScheduleListTool, ScheduleRegistry, ScheduleRunTool, ScheduleStatusTool,
@@ -171,6 +171,27 @@ struct Cli {
     /// so it is OFF by default.
     #[arg(long)]
     require_edit: bool,
+
+    /// **Opt-in** (--agent / --serve): when a round ends incomplete or at `max_tokens` with no
+    /// tool call, re-ask it with the output budget doubled, at most twice and never above 16384,
+    /// instead of failing the turn. On xai-responses / grok-4.3, max_output_tokens caps visible
+    /// output only (reasoning and function-call tokens do not count). Usage.output_tokens is the
+    /// provider total including reasoning, so tokens used can exceed the budget without the cap
+    /// being spent. response.incomplete can also come from max_time_limit or max_prompt_tokens.
+    /// Spends more output tokens, so it is OFF by default (`[agent] truncation_retry`).
+    #[arg(long)]
+    truncation_retry: bool,
+
+    /// **Opt-in** (--agent / --serve): when a round sent with `tool_choice=required` ends
+    /// incomplete or at `max_tokens` with no tool call, drop that prose and re-ask once for
+    /// exactly one tool call, at the same output budget. On the xAI Responses stream the same
+    /// flag cancels the body at the first `message` item if no function call has been seen
+    /// yet (reasoning does not cancel) and spends that one retry immediately. The re-ask is
+    /// not cancelled early. If `--truncation-retry` is also set, that same re-ask also doubles
+    /// the budget (same ceiling, at most two doubles). An `auto` round is not retried by this
+    /// flag. OFF by default (`[agent] required_tool_retry`).
+    #[arg(long)]
+    required_tool_retry: bool,
 
     /// **Accuracy lever, opt-in** (--agent mode): verify-and-fix — when finishing, if --verify-cmd
     /// fails, feed the failure back and keep fixing (bounded) instead of shipping an incomplete
@@ -1081,7 +1102,10 @@ async fn run(extra_tools: Vec<Arc<dyn Tool>>) -> Result<(), Box<dyn std::error::
         let mut gateways: Vec<Arc<dyn Gateway>> = Vec::new();
 
         if let Some(addr) = cli.serve.clone() {
-            let mut gw_config = GatewayConfig::default();
+            // The same room and member maps the Matrix gateway uses. Read even when
+            // `--serve-matrix` is off. An empty policy grants no tools.
+            let mut gw_config =
+                GatewayConfig::default().with_tool_policy(http_tool_policy(&config));
             if !cli.api_key.is_empty() {
                 gw_config = gw_config.with_api_keys(cli.api_key.clone());
             }
@@ -1401,6 +1425,22 @@ async fn supervise_gateways(
             | lvz_gw_matrix::SupervisorStep::Ignore => {}
         }
     }
+}
+
+/// Tool policy for the HTTP and WebSocket gateways, from
+/// `[gateway.matrix_room_tools]` and `[gateway.matrix_user_tools]`.
+///
+/// Both maps are read whether or not the Matrix gateway is running. An absent map
+/// leaves that side empty. An empty policy grants no tools on every HTTP turn.
+fn http_tool_policy(config: &Config) -> ToolPolicy {
+    let mut policy = ToolPolicy::default();
+    if let Some(rooms) = &config.gateway.matrix_room_tools {
+        policy = policy.with_room_tools(rooms.clone());
+    }
+    if let Some(members) = &config.gateway.matrix_user_tools {
+        policy = policy.with_user_tools(members.clone());
+    }
+    policy
 }
 
 /// Matrix gateway from `MATRIX_*` env, with `[gateway]` filling any lattice/identity field the
@@ -1898,6 +1938,8 @@ fn build_agent(
     config = config.with_budget_awareness(cli.budget_awareness || converge);
     // Accuracy levers stay opt-in (efficiency-by-default): only on when explicitly requested.
     config = config.with_require_edit(cli.require_edit);
+    config = config.with_truncation_retry(cli.truncation_retry);
+    config = config.with_required_tool_retry(cli.required_tool_retry);
     config = config.with_verify_and_fix(cli.verify_and_fix);
     if let Some(tb) = cli.thinking_budget {
         config = config.with_forced_thinking(tb.into());
@@ -2164,6 +2206,34 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_tool_policy_reads_the_matrix_maps() {
+        let mut config = Config::default();
+        config.gateway.matrix_room_tools = Some(HashMap::from([(
+            "!ops:hs".to_string(),
+            vec!["shell".to_string(), "read_file".to_string()],
+        )]));
+        config.gateway.matrix_user_tools = Some(HashMap::from([(
+            "@admin:hs".to_string(),
+            vec!["read_file".to_string(), "write_file".to_string()],
+        )]));
+
+        let policy = http_tool_policy(&config);
+        let mut listed = policy.tools_for("!ops:hs", "@admin:hs").unwrap();
+        listed.sort();
+        assert_eq!(listed, vec!["read_file".to_string()]);
+        // Non-empty member map: an unlisted sender gets nothing, in a mapped room and outside one.
+        assert_eq!(policy.tools_for("!ops:hs", "@guest:hs"), Some(Vec::new()));
+        assert_eq!(policy.tools_for("!other:hs", "@guest:hs"), Some(Vec::new()));
+        // Neither map applies only when both are empty.
+        let empty = http_tool_policy(&Config::default());
+        assert!(empty.tools_for("!ops:hs", "@admin:hs").is_none());
+        assert_eq!(
+            empty.closed_tools_for("!ops:hs", Some("@admin:hs"), None),
+            Vec::<String>::new()
+        );
+    }
 
     #[test]
     fn the_default_filter_is_valid_and_scopes_to_our_crates() {
