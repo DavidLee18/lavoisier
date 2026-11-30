@@ -86,6 +86,9 @@ XAI_API_KEY=… cargo run -p lavoisier -- --agent "add a doc comment to the add(
 
 # Serve the shared agent as an HTTP/WebSocket gateway (+ in-memory session continuity):
 XAI_API_KEY=… cargo run -p lavoisier -- --serve 127.0.0.1:8080
+# POST /v1/turns and each GET /v1/ws text frame take the same JSON body.
+# A body with no usable sender is granted no tools. allowed_tools can only narrow.
+# { "session": "!room:server", "input": "text", "sender": "@user:server", "allowed_tools": ["read_file"] }
 
 # Run scheduled agent turns (in-process cron, UTC) — standalone or alongside --serve/--serve-matrix:
 XAI_API_KEY=… cargo run -p lavoisier -- --cron "*/30 9-17 * * 1-5 summarise new CI failures"
@@ -94,6 +97,14 @@ XAI_API_KEY=… cargo run -p lavoisier -- --cron "*/30 9-17 * * 1-5 summarise ne
 ANTHROPIC_API_KEY=… cargo run -p lavoisier -- --serve-matrix
 ANTHROPIC_API_KEY=… cargo run -p lavoisier -- --serve-slack
 ```
+
+**HTTP and WebSocket turns.** `POST /v1/turns` (SSE) and each text frame on `GET /v1/ws` take the same JSON body:
+
+```json
+{ "session": "!room:server", "input": "text", "sender": "@user:server", "allowed_tools": ["read_file"] }
+```
+
+`session` defaults to `"default"` and is the room key for the tool policy. `sender` is the principal the caller attributes the turn to. Absent, null, empty, whitespace-only, or longer than 255 bytes means there is no sender context, and the turn is granted no tools. `allowed_tools`, when present, can only narrow the server policy: an empty list grants nothing, and names the policy did not allow are dropped. The gateway always sets an allowlist on the turn, so an HTTP or WebSocket turn never runs with the agent's full tool set. The policy is `[gateway.matrix_room_tools]` and `[gateway.matrix_user_tools]`, read for `--serve` as well as `--serve-matrix`. A room and member those maps do not constrain is granted no tools on this path.
 
 Gateways compose: `--serve`, `--serve-matrix`, `--serve-slack`, and `--cron`/`--cron-file` all drive
 **one** shared agent and run concurrently in the same process, so a single low-resource host can
@@ -184,7 +195,11 @@ plaintext and encrypted rooms:
   allowed by the room *and* the member), otherwise that member's own set. Enforced in the agent core
   per turn, so a disallowed tool is neither advertised to the model nor runnable. Scheduled jobs do
   not consult the member map: a tool job runs through the registry, and a prompt job has no sender.
-  Pair with allowed-rooms/-users for a deny-by-default perimeter.
+  The same two maps govern `POST /v1/turns` and `GET /v1/ws` (`--serve` reads them even when
+  `--serve-matrix` is off). On that path the grant fails closed: a body with no usable `sender`
+  gets no tools, and a room and member the maps do not constrain gets no tools rather than the
+  full set. A request `allowed_tools` list can only narrow the grant. Provider-hosted tools are
+  filtered by the same allowlist. Pair with allowed-rooms/-users for a deny-by-default perimeter.
 - **Home room** — `MATRIX_HOME_ROOM` (or `[gateway] matrix_home_room`) names one room that receives a
   friendly "going offline" notice when the gateway is stopped (SIGTERM / Ctrl-C); the process then exits
   cleanly. The notice is localised (Korean when `--lang`/`LANG` is `KO_KR`, English otherwise).
@@ -356,6 +371,11 @@ them. `TARGET` is either a command to spawn (stdio transport) or an `http(s)://`
 HTTP). Tools are namespaced `<label>_<tool>` so they never shadow the built-ins. E.g.
 `--mcp-server 'fs: npx -y @modelcontextprotocol/server-filesystem .'`. Configurable via `[mcp] servers`.
 
+The first model round of a turn that offers at least one tool sends `tool_choice=required`.
+Later rounds in that turn send `auto`, so the model can still finish in prose. A round with no
+tools advertised keeps the previous choice: the field is omitted for an empty grant, and the
+live-ops summary round sends `none`.
+
 xAI has **three transports**: `--provider xai` (`/chat/completions`), `xai-grpc` (native gRPC), and
 `xai-responses` (the Responses API). Provider-run tools exist **only** on `xai-responses` — Live
 Search on `/chat/completions` has been 410 Gone since 2026-01-12. Note that `xai-responses` does not
@@ -379,7 +399,14 @@ success gate, e.g. `cargo test`) · `--tune-state <path>` (persist learned profi
 Accuracy levers (opt-in — Lavoisier is efficient by default, so these trade cost for completion and
 are **off** unless asked for): `--require-edit` (don't let an edit task finish having changed nothing)
 · `--verify-and-fix` (when finishing, if `--verify-cmd` fails, feed the failure back and keep fixing,
-bounded — best with a real test gate).
+bounded — best with a real test gate) · `--truncation-retry` (re-ask a round that ends incomplete or
+at max tokens with no tool call, doubling the output budget, at most twice and never above 16384) ·
+`--required-tool-retry` (when that round was `tool_choice=required`, drop the prose, append one nudge
+for exactly one tool call, and re-ask once at the same budget; on xAI Responses, cancel the stream
+at the first `message` item before any function call and spend that same retry immediately — the
+re-ask is not cancelled early; if `--truncation-retry` is also on, that same re-ask also doubles
+the budget). `[agent]` denies unknown keys, so set
+`required_tool_retry` only on a build that knows the field.
 
 Gateway: `--api-key <KEY>` (repeatable) · `--rate-limit <N per 60s>`.
 
