@@ -76,6 +76,8 @@ pub struct GatewayConfig {
     outbox: Option<Arc<dyn OutboxRead>>,
     /// Directory of persisted job attempts. Absent ⇒ the table stays in memory.
     attempt_dir: Option<std::path::PathBuf>,
+    /// Hard cap on one `POST /v1/jobs/{id}` attempt. `None` ⇒ 1800s.
+    jobs_timeout: Option<Duration>,
     /// `GET /v1/sessions/{session}/trace`. Absent ⇒ the route is not mounted.
     trace: Option<Arc<dyn TraceRead>>,
     /// `POST /v1/confirm`. Absent ⇒ the route is not mounted.
@@ -100,6 +102,14 @@ impl GatewayConfig {
     /// Serve `POST /v1/jobs/{id}` (one attempt of a scheduled job per call) through `runner`.
     pub fn with_jobs(mut self, runner: Arc<dyn jobs::JobRunner>) -> Self {
         self.jobs = Some(runner);
+        self
+    }
+
+    /// Bound one `POST /v1/jobs/{id}` attempt. `None` keeps the 1800s default.
+    ///
+    /// The SSE stream ends at this deadline even when the runner is still inside a tool call.
+    pub fn with_jobs_timeout(mut self, timeout: Duration) -> Self {
+        self.jobs_timeout = Some(timeout);
         self
     }
 
@@ -277,6 +287,7 @@ impl HttpGateway {
         let mount_recover = config.recover.is_some();
         let jobs = config.jobs.clone();
         let attempt_dir = config.attempt_dir.clone();
+        let jobs_timeout = config.jobs_timeout;
         let guard = Arc::new(Guard::new(config));
         let mut routes = Router::new()
             .route("/v1/turns", post(post_turn))
@@ -297,7 +308,9 @@ impl HttpGateway {
         }
         let mut protected = routes.with_state(state.clone());
         if let Some(runner) = jobs {
-            protected = protected.merge(jobs::router(runner, attempt_dir));
+            let timeout =
+                jobs_timeout.unwrap_or(Duration::from_secs(jobs::DEFAULT_JOBS_TIMEOUT_SECS));
+            protected = protected.merge(jobs::router(runner, attempt_dir, timeout));
         }
         let protected = protected.route_layer(middleware::from_fn_with_state(guard, guard_request));
         Router::new()

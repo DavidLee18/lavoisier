@@ -31,8 +31,8 @@ pub fn cancel_attempt(job: &str) -> bool {
 }
 
 use super::{
-    finish, log_verbose, now_unix, poll_pending, run_action, ActionOutcome, FireReport,
-    PendingWork, ScheduleJob, ScheduleRegistry, MIN_PENDING_BUDGET,
+    log_verbose, now_unix, poll_pending, run_action, ActionOutcome, FireReport, PendingWork,
+    ScheduleJob, ScheduleRegistry, MIN_PENDING_BUDGET,
 };
 
 /// The verdict of one attempt.
@@ -98,12 +98,21 @@ impl ScheduleRegistry {
         {
             Ok(o) => o,
             Err(_) => {
+                // `finish` would run `summarize`, which is another model turn and is not
+                // covered by the timer that just fired. A hung summary kept the SSE open
+                // past `--jobs-timeout`. The failure text is the report; skip the model.
                 cancel_on_timeout.cancel();
-                let e = format!(
-                    "attempt did not finish within the jobs timeout ({}s)",
-                    timeout.as_secs()
-                );
-                finish(&job, agent, Err(e), Vec::new(), None, Vec::new()).await
+                ActionOutcome {
+                    accepted: None,
+                    result: Err(format!(
+                        "attempt did not finish within the jobs timeout ({}s)",
+                        timeout.as_secs()
+                    )),
+                    usage: None,
+                    summary: None,
+                    tools_used: Vec::new(),
+                    images: Vec::new(),
+                }
             }
         };
         // The caller numbers the chain; align the registry's counter so `record` numbers the
@@ -181,6 +190,7 @@ impl ScheduleRegistry {
 mod tests {
     use super::*;
     use crate::{Action, CronSchedule};
+    use futures::stream::StreamExt;
     use lvz_protocol::{AgentError, Event, Tool, ToolError, ToolOutput, TurnRequest};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -412,5 +422,53 @@ mod tests {
             flag.load(Ordering::SeqCst),
             "the attempt token was cancelled"
         );
+    }
+
+    /// A summary turn sits inside `drive`, so the jobs timeout cancels it. The timeout arm must
+    /// not start another summary: that call is outside the timer and would hold the SSE open.
+    #[tokio::test]
+    async fn timeout_does_not_wait_for_a_summary_turn() {
+        let job = ScheduleJob {
+            id: "wake".into(),
+            expr: "25 10 * * 2".into(),
+            schedule: CronSchedule::parse("25 10 * * 2").unwrap(),
+            action: Action::Tool {
+                name: "server_wake".into(),
+                args: serde_json::json!({}),
+            },
+            room: None,
+            session: "wake".into(),
+            summarize: Some("say it".into()),
+            retry_max: 1,
+            retry_wait: 60,
+        };
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(Wake("ok")));
+        let reg = ScheduleRegistry::new(vec![job]);
+        let agent: Arc<dyn AgentHandle> = Arc::new(HangAgent);
+        let hung = tokio::time::timeout(
+            Duration::from_secs(2),
+            reg.run_attempt(0, 1, &tools, &agent, Duration::from_millis(50), |_| {}),
+        )
+        .await;
+        let r = hung
+            .expect("summary turn must not outlive the jobs timeout")
+            .unwrap();
+        assert!(!r.ok);
+        assert!(r.body.contains("did not finish within the jobs timeout"));
+        assert_eq!(r.retry_in, Some(60));
+    }
+
+    /// `submit` returns a stream that never yields.
+    struct HangAgent;
+    #[async_trait::async_trait]
+    impl AgentHandle for HangAgent {
+        async fn submit(
+            &self,
+            _t: TurnRequest,
+        ) -> Result<futures::stream::BoxStream<'static, Result<Event, AgentError>>, AgentError>
+        {
+            Ok(futures::stream::pending().boxed())
+        }
     }
 }
