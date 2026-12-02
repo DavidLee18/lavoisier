@@ -9,8 +9,9 @@
 //!
 //! Idempotency is in memory (lost on restart, which the caller's fenced receipt covers): a key
 //! that is still running answers 409, a finished key replays its terminal event with
-//! `replayed: true`. The attempt runs detached, so a dropped stream does not cancel it. One
-//! attempt per job at a time (409 `in_progress` for a second key while one runs).
+//! `replayed: true`. The attempt runs on its own task, so a dropped stream does not cancel it;
+//! the configured jobs timeout still ends the task and the SSE body. One attempt per job at a
+//! time (409 `in_progress` for a second key while one runs).
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
@@ -38,6 +39,12 @@ pub const MAX_ENTRIES: usize = 1024;
 pub const ENTRY_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Oldest `scheduled_minute` accepted, relative to now.
 pub const MAX_AGE_SECS: u64 = 6 * 3600;
+/// Default hard cap on one attempt when the caller does not set one. Matches `--jobs-timeout`.
+pub const DEFAULT_JOBS_TIMEOUT_SECS: u64 = 1800;
+/// Extra time after the configured cap before the HTTP stream itself ends. The runner's own
+/// timer is the cap; this grace lets that report win, and still closes the socket if `run`
+/// never returns.
+const STREAM_GRACE: Duration = Duration::from_secs(1);
 
 /// The request body.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -114,12 +121,24 @@ pub(crate) struct JobsState {
     runner: Arc<dyn JobRunner>,
     entries: Mutex<HashMap<String, Entry>>,
     dir: Option<std::path::PathBuf>,
+    /// Configured attempt cap. The socket closes [`STREAM_GRACE`] after this.
+    timeout: Duration,
+}
+
+enum Frame {
+    Event(SseEvent),
+    /// Yield this event and then end the body, even if a stuck task still holds a sender.
+    Terminal(SseEvent),
 }
 
 /// The route, unguarded; `router_with` puts it behind the API-key guard.
 ///
 /// `dir` persists attempts. A `running` row read back at startup is `lost`.
-pub(crate) fn router(runner: Arc<dyn JobRunner>, dir: Option<std::path::PathBuf>) -> Router {
+pub(crate) fn router(
+    runner: Arc<dyn JobRunner>,
+    dir: Option<std::path::PathBuf>,
+    timeout: Duration,
+) -> Router {
     let mut entries = HashMap::new();
     if let Some(dir) = &dir {
         for (key, entry) in load_attempts(dir) {
@@ -130,6 +149,7 @@ pub(crate) fn router(runner: Arc<dyn JobRunner>, dir: Option<std::path::PathBuf>
         runner,
         entries: Mutex::new(entries),
         dir,
+        timeout,
     });
     Router::new()
         .route("/v1/jobs/{id}", post(post_job))
@@ -168,9 +188,36 @@ fn terminal_event(job: &str, t: &Terminal, replayed: bool) -> SseEvent {
     }
 }
 
-fn sse(rx: tokio::sync::mpsc::UnboundedReceiver<SseEvent>) -> Response {
-    let s = stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|e| (Ok::<_, Infallible>(e), rx))
+fn timeout_error(timeout: Duration) -> SseEvent {
+    let message = format!(
+        "attempt did not finish within the jobs timeout ({}s)",
+        timeout.as_secs()
+    );
+    SseEvent::default()
+        .event("error")
+        .data(serde_json::json!({ "error": message }).to_string())
+}
+
+fn sse(rx: tokio::sync::mpsc::UnboundedReceiver<Frame>, timeout: Duration) -> Response {
+    // Polled on the connection task, not the attempt task. A tool that blocks a worker
+    // without yielding cannot postpone this deadline.
+    let deadline = tokio::time::Instant::now()
+        + timeout
+            .saturating_add(STREAM_GRACE)
+            .saturating_add(STREAM_GRACE);
+    let s = stream::unfold(Some(rx), move |rx| async move {
+        let mut rx = rx?;
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
+            maybe = rx.recv() => match maybe {
+                Some(Frame::Event(event)) => Some((Ok::<_, Infallible>(event), Some(rx))),
+                Some(Frame::Terminal(event)) => Some((Ok(event), None)),
+                None => None,
+            },
+            _ = &mut sleep => Some((Ok(timeout_error(timeout)), None)),
+        }
     });
     Sse::new(s.boxed())
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
@@ -226,9 +273,10 @@ async fn post_job(
     }
 
     let async_ack = respond_async(&headers);
+    let timeout = st.timeout;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     {
-        let mut map = st.entries.lock().expect("jobs map poisoned");
+        let mut map = lock_entries(&st);
         map.retain(|_, e| e.done.is_none() || e.at.elapsed() < ENTRY_TTL);
         if let Some(e) = map.get(&req.idempotency_key) {
             if e.job != id {
@@ -238,9 +286,9 @@ async fn post_job(
             return match &e.done {
                 None => reject(StatusCode::CONFLICT, "in_progress", "this key is running"),
                 Some(t) => {
-                    let _ = tx.send(terminal_event(&id, t, true));
+                    let _ = tx.send(Frame::Terminal(terminal_event(&id, t, true)));
                     drop(tx);
-                    sse(rx)
+                    sse(rx, timeout)
                 }
             };
         }
@@ -269,10 +317,14 @@ async fn post_job(
                 at: Instant::now(),
             },
         );
-        save_attempt(&st, &req.idempotency_key);
     }
+    // File IO stays off the map lock. `save_attempt` locks again; calling it while this
+    // guard was held deadlocked the worker (`Mutex` is not reentrant) before any byte
+    // was written, and on a current-thread runtime that wedged the whole listener.
+    save_attempt(&st, &req.idempotency_key);
 
-    // Detached: a dropped stream does not cancel the attempt; its verdict stays replayable.
+    // A dropped stream does not cancel the attempt. The cap still ends it, from a task
+    // that is not the one inside `run`, so a stuck tool cannot postpone the terminal event.
     let status_key = req.idempotency_key.clone();
     let status_job = id.clone();
     tokio::spawn(async move {
@@ -291,26 +343,44 @@ async fn post_job(
             }
             if !std::mem::replace(&mut sent, true) {
                 let d = serde_json::json!({ "job": wjob, "body": body }).to_string();
-                let _ = wtx.send(SseEvent::default().event("waiting").data(d));
+                let _ = wtx.send(Frame::Event(SseEvent::default().event("waiting").data(d)));
             }
         });
-        let run = st.runner.run(&id, &req, waiting);
-        let t = match std::panic::AssertUnwindSafe(run).catch_unwind().await {
-            Ok(Ok(r)) => Terminal::Report(r),
-            Ok(Err(e)) => Terminal::Error(e),
-            Err(_) => Terminal::Error("job attempt panicked".into()),
+        let run_st = Arc::clone(&st);
+        let run_id = id.clone();
+        let run_req = req.clone();
+        let mut child = tokio::spawn(async move {
+            let run = run_st.runner.run(&run_id, &run_req, waiting);
+            match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+                Ok(Ok(r)) => Terminal::Report(r),
+                Ok(Err(e)) => Terminal::Error(e),
+                Err(_) => Terminal::Error("job attempt panicked".into()),
+            }
+        });
+        let t = tokio::select! {
+            joined = &mut child => match joined {
+                Ok(t) => t,
+                Err(_) => Terminal::Error("job attempt panicked".into()),
+            },
+            _ = tokio::time::sleep(timeout.saturating_add(STREAM_GRACE)) => {
+                child.abort();
+                Terminal::Error(format!(
+                    "attempt did not finish within the jobs timeout ({}s)",
+                    timeout.as_secs()
+                ))
+            }
         };
-        if let Some(e) = st
-            .entries
-            .lock()
-            .expect("jobs map poisoned")
-            .get_mut(&req.idempotency_key)
         {
-            e.done = Some(t.clone());
-            e.at = Instant::now();
+            let mut map = lock_entries(&st);
+            if let Some(entry) = map.get_mut(&req.idempotency_key) {
+                if entry.done.is_none() {
+                    entry.done = Some(t.clone());
+                    entry.at = Instant::now();
+                }
+            }
         }
         save_attempt(&st, &req.idempotency_key);
-        let _ = tx.send(terminal_event(&id, &t, false));
+        let _ = tx.send(Frame::Terminal(terminal_event(&id, &t, false)));
     });
     if async_ack {
         let status_url = format!("/v1/jobs/{status_job}/attempts/{status_key}");
@@ -323,7 +393,14 @@ async fn post_job(
         )
             .into_response();
     }
-    sse(rx)
+    sse(rx, timeout)
+}
+
+fn lock_entries(st: &JobsState) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
+    match st.entries.lock() {
+        Ok(map) => map,
+        Err(err) => err.into_inner(),
+    }
 }
 
 async fn get_attempt(

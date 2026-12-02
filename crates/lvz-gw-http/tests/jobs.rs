@@ -389,3 +389,133 @@ async fn a_running_attempt_is_lost_after_restart() {
     assert_eq!(kept["state"], "done");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A tool that never returns. `live` drops when the attempt task is dropped.
+struct Hang {
+    live: Arc<AtomicUsize>,
+}
+
+struct LiveGuard(Arc<AtomicUsize>);
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl JobRunner for Hang {
+    fn validate(&self, job: &str, req: &JobRequest) -> Result<(), JobRejection> {
+        if job != "hang" {
+            return Err(JobRejection::UnknownJob);
+        }
+        if !req.scheduled_minute.is_multiple_of(300) {
+            return Err(JobRejection::Invalid(
+                "not_a_slot",
+                "not a cron slot".into(),
+            ));
+        }
+        if !(1..=4).contains(&req.attempt) {
+            return Err(JobRejection::Invalid("bad_attempt", "1..=4".into()));
+        }
+        Ok(())
+    }
+
+    async fn run(
+        &self,
+        _job: &str,
+        _req: &JobRequest,
+        _waiting: Box<dyn FnMut(String) + Send>,
+    ) -> Result<JobReport, String> {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        let _guard = LiveGuard(self.live.clone());
+        std::future::pending::<()>().await;
+        Err("hang returned".into())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hung_job_ends_on_timeout_and_a_dropped_stream_does_not_wedge() {
+    let dir = std::env::temp_dir().join(format!("lav-jobs-hang-{}-{}", std::process::id(), slot()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let hang = Arc::new(Hang {
+        live: Arc::new(AtomicUsize::new(0)),
+    });
+    let cfg = GatewayConfig::default()
+        .with_api_keys(["k".to_string()])
+        .with_jobs(hang.clone())
+        .with_jobs_timeout(Duration::from_millis(400))
+        .with_attempt_dir(dir.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    let app = HttpGateway::router_with(Arc::new(NoAgent), cfg);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let body = req("hang-stay", 1);
+
+    let stayed = client
+        .post(format!("{url}/v1/jobs/hang"))
+        .bearer_auth("k")
+        .json(&body)
+        .send()
+        .await
+        .expect("response headers");
+    assert_eq!(stayed.status(), 200);
+    let text = stayed.text().await.expect("sse must finish");
+    assert!(
+        text.contains("jobs timeout"),
+        "terminal SSE event missing: {text:?}"
+    );
+
+    let dropped = client
+        .post(format!("{url}/v1/jobs/hang"))
+        .bearer_auth("k")
+        .json(&req("hang-drop", 1))
+        .send()
+        .await
+        .expect("second attempt headers");
+    assert_eq!(dropped.status(), 200);
+    drop(dropped);
+
+    let health = client
+        .get(format!("{url}/health"))
+        .send()
+        .await
+        .expect("listener still serves");
+    assert_eq!(health.status(), 200);
+    assert_eq!(health.text().await.unwrap(), "ok");
+
+    let mut replay_text = String::new();
+    for _ in 0..40 {
+        if hang.live.load(Ordering::SeqCst) == 0 {
+            let replay = client
+                .post(format!("{url}/v1/jobs/hang"))
+                .bearer_auth("k")
+                .json(&req("hang-drop", 1))
+                .send()
+                .await
+                .expect("replay");
+            if replay.status() == 200 {
+                replay_text = replay.text().await.unwrap_or_default();
+                if replay_text.contains("jobs timeout") {
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        hang.live.load(Ordering::SeqCst),
+        0,
+        "attempt task was not released"
+    );
+    assert!(
+        replay_text.contains("jobs timeout"),
+        "replay had no terminal event: {replay_text:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

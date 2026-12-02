@@ -1152,6 +1152,7 @@ async fn run(extra_tools: Vec<Arc<dyn Tool>>) -> Result<(), Box<dyn std::error::
                             agent.clone(),
                             timeout,
                         )))
+                        .with_jobs_timeout(timeout)
                         .with_attempt_dir(attempts);
                 }
             }
