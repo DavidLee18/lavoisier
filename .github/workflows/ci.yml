@@ -42,10 +42,7 @@ jobs:
           "$HOME/.protoc/bin/protoc" --version
 
       - name: Rust toolchain
-        uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master @ 2026-06-18
-        with:
-          toolchain: stable
-          components: clippy, rustfmt
+        run: rustup show
 
       - name: Format
         run: cargo fmt --all --check
@@ -87,10 +84,7 @@ jobs:
           "$HOME/.protoc/bin/protoc" --version
 
       - name: Rust toolchain
-        uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master @ 2026-06-18
-        with:
-          toolchain: stable
-          components: clippy
+        run: rustup show
 
       - name: Clippy + test (e2ee)
         run: |
