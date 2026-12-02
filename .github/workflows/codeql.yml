@@ -51,9 +51,7 @@ jobs:
           "$HOME/.protoc/bin/protoc" --version
 
       - name: Rust toolchain
-        uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master @ 2026-06-18
-        with:
-          toolchain: "1.100.1"
+        run: rustup show
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4.38.0
