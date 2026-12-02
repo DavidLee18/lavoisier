@@ -6,7 +6,7 @@
 # builder stage (lvz-xai/build.rs compiles the vendored protos); the runtime image has none.
 
 # --- builder ---------------------------------------------------------------
-FROM --platform=linux/arm64 docker.io/library/rust:1.88-bookworm AS builder
+FROM --platform=linux/arm64 docker.io/library/rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS builder
 
 # protobuf-compiler = protoc; libprotobuf-dev ships the well-known .proto sources
 # (/usr/include/google/protobuf/*.proto) that this protoc needs on the include path.
