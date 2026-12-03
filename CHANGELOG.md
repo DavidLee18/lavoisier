@@ -5,13 +5,21 @@ Notable changes to Lavoisier. Older release notes are in the git history and in
 
 ## [Unreleased]
 
-### Jobs SSE hang
+The root workspace pins at the start of this stack were `lvz-tools` 0.1.3 and `lvz-memory` 0.3.3, the versions crates.io already served. Later notes below record the 0.18.17–0.18.20 bumps on main.
+
+## [0.19.1] - 2026-12-02
+
+Versions: `lavoisier` 0.19.0 → 0.19.1, `lvz-gw-http` 0.2.0 → 0.2.1, `lvz-schedule` 0.5.0 → 0.5.1, `lvz-gw-cron` 0.5.0 → 0.5.1, `lvz-gw-matrix` 0.8.0 → 0.8.1. Other crates stay at their 0.19.0 versions. Not tagged or published from this change.
+
+### Jobs SSE hang (#73)
 
 - `POST /v1/jobs/{id}` ends the SSE body when the attempt passes `--jobs-timeout` (default 1800s). The runner's timer no longer starts a summary turn after that cap, and the HTTP stream has its own deadline so a tool that never returns still produces a terminal `event: error`. The attempt task is aborted at that deadline. A task parked on an await is dropped; a blocking syscall keeps its worker until the call returns, and the stream still ends because the deadline is on the connection task.
 - Persisting an attempt locked the in-memory job map and then locked it again. `std::sync::Mutex` is not reentrant, so that pinned the worker before any response byte. On the current-thread runtime nothing else could run, including `GET /health`. The write now happens after the guard is dropped.
-- No crate version bump. `GatewayConfig::with_jobs_timeout` is additive; leaving it unset keeps 1800s.
+- `GatewayConfig::with_jobs_timeout` is additive; leaving it unset keeps 1800s. `lvz-gw-cron` and `lvz-gw-matrix` take a patch bump because they depend on `lvz-schedule`, and the workspace pins move to the new versions.
 
-The root workspace pins at the start of this stack were `lvz-tools` 0.1.3 and `lvz-memory` 0.3.3, the versions crates.io already served. Later notes below record the 0.18.17–0.18.20 bumps on main.
+### Toolchain (#72)
+
+- CI, the release workflow, and the image builder take Rust 1.100.1 from `rust-toolchain.toml`. No crate API change.
 
 ## [0.19.0] - 2026-11-26
 

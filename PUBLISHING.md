@@ -53,6 +53,15 @@ help@crates.io.)
 Note: publishing is **public and effectively permanent** (a version can be yanked but not deleted).
 Bump only the crates whose source actually changed (and any crate that depends on a bumped crate, so its
 version requirement still resolves); leave the rest at their published version. Latest changed set
+(`v0.19.1`): **jobs SSE hang**. `POST /v1/jobs/{id}` ends at `--jobs-timeout` and does not start a
+summary turn after the cap. `lvz-gw-http` (0.2.0→**0.2.1** — additive `GatewayConfig::with_jobs_timeout`),
+`lvz-schedule` (0.5.0→**0.5.1**), `lvz-gw-cron` (0.5.0→**0.5.1** — depends on `lvz-schedule`),
+`lvz-gw-matrix` (0.8.0→**0.8.1** — depends on `lvz-schedule`) and `lavoisier` (0.19.0→**0.19.1**).
+All patches. Publish order (dependencies first, `lavoisier` last): `lvz-gw-http` → `lvz-schedule` →
+`lvz-gw-cron` → `lvz-gw-matrix` → `lavoisier`. The §1 loops already include every bumped crate, in
+that relative order, plus `lvz-xai`, `lvz-gw-a2a`, `lvz-gw-acp`, `lvz-gw-tui`, and `lvz-mcp`. The
+other crates stay put. Do not tag or publish from the draft that introduces this note.
+Earlier changed set
 (`v0.19.0`): **confirm gate, trace, detached jobs, cancel, async attempts**, plus a minor bump of every
 already-published crate whose public API exposes a type from a crate bumped here. In publish order:
 `lvz-protocol` 0.1.12→**0.2.0**, `lvz-xai` 0.1.4→**0.1.5** (never published), `lvz-anthropic`

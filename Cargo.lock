@@ -1602,7 +1602,7 @@ dependencies = [
 
 [[package]]
 name = "lavoisier"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "async-trait",
  "clap",
@@ -1844,7 +1844,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-gw-cron"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -1859,7 +1859,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-gw-http"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1875,7 +1875,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-gw-matrix"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-schedule"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "async-trait",
  "futures",
