@@ -29,7 +29,7 @@ base64.workspace = true
 aes = { version = "0.8", optional = true }
 aes-gcm = { version = "0.10", optional = true }
 ctr = { version = "0.9", optional = true }
-hkdf = { version = "0.12", optional = true }
+hkdf = { version = "0.13", optional = true }
 hmac = { version = "0.12", optional = true }
 sha2 = { version = "0.10", optional = true }
 getrandom = { version = "0.2", optional = true }
