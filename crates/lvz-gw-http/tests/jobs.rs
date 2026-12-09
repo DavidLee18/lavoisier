@@ -68,6 +68,7 @@ impl JobRunner for Runner {
             retry_in_s: (req.attempt == 1).then_some(60),
             gave_up: false,
             images: 0,
+            image: None,
         })
     }
 }
