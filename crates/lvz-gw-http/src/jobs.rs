@@ -4,8 +4,9 @@
 //! The caller owns the clock, the lease and the retry chain; this route owns nothing durable.
 //! Request `{"scheduled_minute", "idempotency_key", "attempt"}`; the answer is an SSE stream:
 //! at most one `event: waiting` (`{"job","body"}`), then exactly one terminal `event: report`
-//! (`{"job","ok","body","attempt","retry_in_s","gave_up","images","replayed"}`) or
-//! `event: error` (`{"error"}`), with a keep-alive comment every 15 s.
+//! (`{"job","ok","body","attempt","retry_in_s","gave_up","images","replayed"}`, and `image`
+//! when the attempt carried a JPEG) or `event: error` (`{"error"}`), with a keep-alive
+//! comment every 15 s.
 //!
 //! Idempotency is in memory (lost on restart, which the caller's fenced receipt covers): a key
 //! that is still running answers 409, a finished key replays its terminal event with
@@ -80,8 +81,116 @@ pub struct JobReport {
     pub retry_in_s: Option<u64>,
     /// The chain is exhausted.
     pub gave_up: bool,
-    /// How many images the terminal result carried (not transported).
+    /// How many images the terminal result carried.
     pub images: usize,
+    /// First JPEG from the terminal result. The caller uploads it and sends
+    /// `m.image`. Absent when the attempt had no JPEG. `images` stays the count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ReportImage>,
+}
+
+/// One JPEG a job attempt wants posted as Matrix `m.image`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportImage {
+    /// Filename, also the `m.image` body.
+    pub filename: String,
+    /// MIME type, `image/jpeg` or `image/jpg`.
+    pub media_type: String,
+    /// Base64 payload. Not a sliced prefix.
+    pub data_base64: String,
+}
+
+/// Why a JPEG was not attached to a [`JobReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReportImageError {
+    /// Base64 longer than [`lvz_protocol::MAX_TOOL_IMAGE_BASE64`]. The payload is not sliced.
+    TooLarge {
+        /// Length of `data_base64` in bytes.
+        len: usize,
+    },
+}
+
+impl std::fmt::Display for ReportImageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge { len } => write!(
+                f,
+                "image base64 is {len} bytes, over the {} byte limit",
+                lvz_protocol::MAX_TOOL_IMAGE_BASE64
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReportImageError {}
+
+impl ReportImage {
+    /// Build a report image, or [`ReportImageError::TooLarge`] when `data_base64` exceeds
+    /// [`lvz_protocol::MAX_TOOL_IMAGE_BASE64`]. The string is not sliced.
+    pub fn try_new(
+        filename: impl Into<String>,
+        media_type: impl Into<String>,
+        data_base64: impl Into<String>,
+    ) -> Result<Self, ReportImageError> {
+        let image = Self {
+            filename: filename.into(),
+            media_type: media_type.into(),
+            data_base64: data_base64.into(),
+        };
+        image.check()?;
+        Ok(image)
+    }
+
+    fn check(&self) -> Result<(), ReportImageError> {
+        if self.data_base64.len() > lvz_protocol::MAX_TOOL_IMAGE_BASE64 {
+            Err(ReportImageError::TooLarge {
+                len: self.data_base64.len(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl JobReport {
+    /// `Ok(())` when [`JobReport::image`] is absent or within the tool-image cap.
+    pub fn check_image(&self) -> Result<(), ReportImageError> {
+        match &self.image {
+            Some(image) => image.check(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The first JPEG in `images` (`image/jpeg` or `image/jpg`), named `{job}.jpg`.
+///
+/// `Ok(None)` when there is no JPEG. [`ReportImageError::TooLarge`] when that first JPEG's
+/// base64 exceeds [`lvz_protocol::MAX_TOOL_IMAGE_BASE64`]; a later smaller JPEG is not used.
+pub fn first_report_jpeg(
+    job: &str,
+    images: &[lvz_protocol::ToolImage],
+) -> Result<Option<ReportImage>, ReportImageError> {
+    let Some(image) = images.iter().find(|image| is_jpeg(&image.media_type)) else {
+        return Ok(None);
+    };
+    ReportImage::try_new(
+        format!("{job}.jpg"),
+        image.media_type.clone(),
+        image.data.clone(),
+    )
+    .map(Some)
+}
+
+fn is_jpeg(media_type: &str) -> bool {
+    let media_type = media_type.trim();
+    media_type.eq_ignore_ascii_case("image/jpeg") || media_type.eq_ignore_ascii_case("image/jpg")
+}
+
+fn admit_report(report: JobReport) -> Terminal {
+    match report.check_image() {
+        Ok(()) => Terminal::Report(report),
+        Err(err) => Terminal::Error(err.to_string()),
+    }
 }
 
 /// What runs the attempt (implemented by `lavoisier` over `lvz-schedule`).
@@ -352,7 +461,7 @@ async fn post_job(
         let mut child = tokio::spawn(async move {
             let run = run_st.runner.run(&run_id, &run_req, waiting);
             match std::panic::AssertUnwindSafe(run).catch_unwind().await {
-                Ok(Ok(r)) => Terminal::Report(r),
+                Ok(Ok(r)) => admit_report(r),
                 Ok(Err(e)) => Terminal::Error(e),
                 Err(_) => Terminal::Error("job attempt panicked".into()),
             }
@@ -516,9 +625,9 @@ fn load_attempts(dir: &std::path::Path) -> Vec<(String, Entry)> {
             Some(done) if done.get("error").and_then(|v| v.as_str()).is_some() => Some(
                 Terminal::Error(done["error"].as_str().unwrap_or("").to_string()),
             ),
-            Some(done) if done.get("ok").is_some() => serde_json::from_value(done.clone())
-                .ok()
-                .map(Terminal::Report),
+            Some(done) if done.get("ok").is_some() => {
+                serde_json::from_value(done.clone()).ok().map(admit_report)
+            }
             _ => None,
         };
         let lost = state == "running";
@@ -540,4 +649,118 @@ fn load_attempts(dir: &std::path::Path) -> Vec<(String, Entry)> {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod report_image_tests {
+    use super::*;
+    use lvz_protocol::ToolImage;
+
+    fn jpeg(media_type: &str, data: &str) -> ToolImage {
+        ToolImage {
+            media_type: media_type.into(),
+            data: data.into(),
+        }
+    }
+
+    fn report(image: Option<ReportImage>) -> JobReport {
+        JobReport {
+            ok: true,
+            body: "ok".into(),
+            attempt: 1,
+            retry_in_s: None,
+            gave_up: false,
+            images: usize::from(image.is_some()),
+            image,
+        }
+    }
+
+    #[test]
+    fn serialises_without_image_and_reads_an_old_report() {
+        let value = serde_json::to_value(report(None)).unwrap();
+        assert!(value.get("image").is_none(), "{value}");
+        let old = serde_json::json!({
+            "ok": true,
+            "body": "ok",
+            "attempt": 1,
+            "retry_in_s": null,
+            "gave_up": false,
+            "images": 0
+        });
+        let parsed: JobReport = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed, report(None));
+    }
+
+    #[test]
+    fn serialises_with_image() {
+        let image = ReportImage::try_new("wake.jpg", "image/jpeg", "abcd").unwrap();
+        let value = serde_json::to_value(report(Some(image.clone()))).unwrap();
+        assert_eq!(
+            value["image"],
+            serde_json::json!({
+                "filename": "wake.jpg",
+                "media_type": "image/jpeg",
+                "data_base64": "abcd"
+            })
+        );
+        let parsed: JobReport = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.image, Some(image));
+    }
+
+    #[test]
+    fn first_jpeg_skips_a_leading_png_and_keeps_the_tool_media_type() {
+        let images = vec![
+            jpeg("image/png", "png-bytes"),
+            jpeg("image/jpg", "first"),
+            jpeg("image/jpeg", "second"),
+        ];
+        let got = first_report_jpeg("wake", &images).unwrap();
+        assert_eq!(
+            got,
+            Some(ReportImage {
+                filename: "wake.jpg".into(),
+                media_type: "image/jpg".into(),
+                data_base64: "first".into(),
+            })
+        );
+        assert_eq!(first_report_jpeg("wake", &[]).unwrap(), None);
+        assert_eq!(
+            first_report_jpeg("wake", &[jpeg("image/png", "only")]).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn first_jpeg_over_the_cap_is_a_typed_error_and_is_not_sliced() {
+        let huge = "a".repeat(lvz_protocol::MAX_TOOL_IMAGE_BASE64 + 1);
+        let images = vec![
+            jpeg("image/png", &huge),
+            jpeg("image/jpeg", &huge),
+            jpeg("image/jpeg", "small"),
+        ];
+        let err = first_report_jpeg("wake", &images).unwrap_err();
+        assert_eq!(
+            err,
+            ReportImageError::TooLarge {
+                len: lvz_protocol::MAX_TOOL_IMAGE_BASE64 + 1
+            }
+        );
+        let message = err.to_string();
+        assert!(message.contains(&(lvz_protocol::MAX_TOOL_IMAGE_BASE64 + 1).to_string()));
+        assert!(
+            !message.contains(&huge),
+            "the error names the length and does not carry a sliced payload"
+        );
+        let direct = ReportImage {
+            filename: "wake.jpg".into(),
+            media_type: "image/jpeg".into(),
+            data_base64: huge,
+        };
+        assert_eq!(
+            direct.check(),
+            Err(ReportImageError::TooLarge {
+                len: lvz_protocol::MAX_TOOL_IMAGE_BASE64 + 1
+            })
+        );
+    }
 }

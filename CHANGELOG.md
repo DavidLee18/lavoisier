@@ -7,6 +7,14 @@ Notable changes to Lavoisier. Older release notes are in the git history and in
 
 The root workspace pins at the start of this stack were `lvz-tools` 0.1.3 and `lvz-memory` 0.3.3, the versions crates.io already served. Later notes below record the 0.18.17–0.18.20 bumps on main.
 
+### Job report JPEG
+
+`POST /v1/jobs/{id}` may include `image` on a terminal report: `filename`, `media_type`, and `data_base64` for the first JPEG the attempt returned (`image/jpeg` or `image/jpg`). The field is omitted when there is no JPEG, and a stored report that lacks it still deserializes. `images` remains the count of every admitted image.
+
+A base64 payload longer than `MAX_TOOL_IMAGE_BASE64` (5 MiB) is `ReportImageError::TooLarge`. The bytes are not sliced; that attempt ends as `event: error`.
+
+Not published and not tagged. Crate versions in this change stay `lvz-gw-http` 0.2.1 and `lavoisier` 0.19.1. A release that ships the field needs `lvz-gw-http` 0.2.1 → 0.3.0, because `JobReport` is a public struct and the new field breaks external struct literals. `lavoisier` does not re-export `JobReport`; the binary-only change would be `lavoisier` 0.19.1 → 0.19.2.
+
 ## [0.19.1] - 2026-12-02
 
 Versions: `lavoisier` 0.19.0 → 0.19.1, `lvz-gw-http` 0.2.0 → 0.2.1, `lvz-schedule` 0.5.0 → 0.5.1, `lvz-gw-cron` 0.5.0 → 0.5.1, `lvz-gw-matrix` 0.8.0 → 0.8.1. Other crates stay at their 0.19.0 versions. Not tagged or published from this change.

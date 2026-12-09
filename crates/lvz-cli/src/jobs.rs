@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use lvz_gw_http::jobs::{JobRejection, JobReport, JobRequest, JobRunner};
+use lvz_gw_http::jobs::{first_report_jpeg, JobRejection, JobReport, JobRequest, JobRunner};
 use lvz_protocol::AgentHandle;
 use lvz_schedule::ScheduleRegistry;
 use lvz_tools::ToolRegistry;
@@ -84,6 +84,9 @@ impl JobRunner for ScheduleJobRunner {
             )
             .await
             .ok_or_else(|| format!("job {job} attempt {} not runnable", req.attempt))?;
+        // The endpoint used to see `images` only as a count. `image` is the first JPEG
+        // it should upload and send as m.image. Not published. Not an engine tag.
+        let image = first_report_jpeg(job, &r.images).map_err(|err| err.to_string())?;
         Ok(JobReport {
             ok: r.ok,
             body: r.body,
@@ -91,6 +94,7 @@ impl JobRunner for ScheduleJobRunner {
             retry_in_s: r.retry_in,
             gave_up: r.gave_up,
             images: r.images.len(),
+            image,
         })
     }
 
