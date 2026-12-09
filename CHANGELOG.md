@@ -7,13 +7,15 @@ Notable changes to Lavoisier. Older release notes are in the git history and in
 
 The root workspace pins at the start of this stack were `lvz-tools` 0.1.3 and `lvz-memory` 0.3.3, the versions crates.io already served. Later notes below record the 0.18.17–0.18.20 bumps on main.
 
-### Job report JPEG
+## [0.19.3] - 2026-12-09
 
-`POST /v1/jobs/{id}` may include `image` on a terminal report: `filename`, `media_type`, and `data_base64` for the first JPEG the attempt returned (`image/jpeg` or `image/jpg`). The field is omitted when there is no JPEG, and a stored report that lacks it still deserializes. `images` remains the count of every admitted image.
+Versions: `lavoisier` 0.19.1 → 0.19.3, `lvz-gw-http` 0.2.1 → 0.3.0. `lavoisier` 0.19.2 is not on crates.io and has no git tag. Other crates stay at their published versions. Not tagged or published from this change.
 
-A base64 payload longer than `MAX_TOOL_IMAGE_BASE64` (5 MiB) is `ReportImageError::TooLarge`. The bytes are not sliced; that attempt ends as `event: error`.
+### Job report JPEG (#77)
 
-Not published and not tagged. Crate versions in this change stay `lvz-gw-http` 0.2.1 and `lavoisier` 0.19.1. A release that ships the field needs `lvz-gw-http` 0.2.1 → 0.3.0, because `JobReport` is a public struct and the new field breaks external struct literals. `lavoisier` does not re-export `JobReport`; the binary-only change would be `lavoisier` 0.19.1 → 0.19.2.
+- `POST /v1/jobs/{id}` may include `image` on a terminal report: `filename`, `media_type`, and `data_base64` for the first JPEG the attempt returned (`image/jpeg` or `image/jpg`). The field is omitted when there is no JPEG, and a stored report that lacks it still deserializes. `images` remains the count of every admitted image.
+- A base64 payload longer than `MAX_TOOL_IMAGE_BASE64` (5 MiB) is `ReportImageError::TooLarge`. The bytes are not sliced; that attempt ends as `event: error`.
+- `lvz-gw-http` takes a minor bump because `JobReport` gains a public field. `lavoisier` is the only crate that depends on it; the workspace requirement moves to `0.3.0`. Since `v0.19.1`, no other crate's source changed. Publish order: `lvz-gw-http`, then `lavoisier`.
 
 ## [0.19.1] - 2026-12-02
 

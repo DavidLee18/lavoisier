@@ -53,6 +53,12 @@ help@crates.io.)
 Note: publishing is **public and effectively permanent** (a version can be yanked but not deleted).
 Bump only the crates whose source actually changed (and any crate that depends on a bumped crate, so its
 version requirement still resolves); leave the rest at their published version. Latest changed set
+(`v0.19.3`): **job report JPEG**. `POST /v1/jobs/{id}` may include `image` (the first JPEG).
+`lvz-gw-http` (0.2.1→**0.3.0** — public `JobReport.image`; `ReportImageError::TooLarge` over
+`MAX_TOOL_IMAGE_BASE64`) and `lavoisier` (0.19.1→**0.19.3** — fills that field; `0.19.2` was never
+published). Publish order: `lvz-gw-http` → `lavoisier`. Other crates stay put. Do not tag or
+publish from the draft that introduces this note.
+Earlier changed set
 (`v0.19.1`): **jobs SSE hang**. `POST /v1/jobs/{id}` ends at `--jobs-timeout` and does not start a
 summary turn after the cap. `lvz-gw-http` (0.2.0→**0.2.1** — additive `GatewayConfig::with_jobs_timeout`),
 `lvz-schedule` (0.5.0→**0.5.1**), `lvz-gw-cron` (0.5.0→**0.5.1** — depends on `lvz-schedule`),
