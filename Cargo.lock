@@ -1602,7 +1602,7 @@ dependencies = [
 
 [[package]]
 name = "lavoisier"
-version = "0.19.1"
+version = "0.19.3"
 dependencies = [
  "async-trait",
  "clap",
@@ -1859,7 +1859,7 @@ dependencies = [
 
 [[package]]
 name = "lvz-gw-http"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
