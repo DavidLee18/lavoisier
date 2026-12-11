@@ -12,13 +12,14 @@ Versions: `lavoisier` 0.19.3 → 0.19.4, `lvz-protocol` 0.2.0 → 0.2.1, `lvz-to
 - grok-3 / grok-4 count reasoning tokens inside `max_output_tokens`. A 2048 cap (the CLI default) can finish `response.incomplete` with reason `max_output_tokens` before any tool call. The Responses adapter adds 8192 tokens on top of the requested budget for those models. grok-2 keeps the requested cap.
 - `response.incomplete` keeps `incomplete_details.reason` (`max_output_tokens`, `max_time_limit`, or `max_prompt_tokens`) on the stop label.
 - `lav` turns truncation retry and the required-tool nudge on. `--no-truncation-retry`, `--no-required-tool-retry`, or `[agent] truncation_retry` / `required_tool_retry = false` turn them off. `AgentConfig::default()` still leaves both off.
-- When the retries are spent, the room gets "The reply was cut off before a tool call. Please try again." The budget and token counts stay in the log.
+- When the retries are spent, the room gets "response incomplete: The reply was cut off before a tool call. Please try again." The leading `response incomplete` is the marker the Matrix notice classifier matches for `OutputTruncated`. The budget and token counts stay in the log.
 
 ### Confirm, then act
 
 - `obs_streaming` stop (and any tool whose `requires_confirmation` is true) does not run in the turn that asks. The turn ends. The same arguments run only on a later turn after the user agrees.
 - The first round still forces a tool call. `request_confirmation` is the call that asks without acting. A model that calls the destructive tool while asking is refused.
 - Schedule, job, and already-confirmed origins are not held. `lvz-extra-tools` does not need a change for `obs_streaming` stop. Other destructive tools should implement `Tool::requires_confirmation`.
+- The two-person confirm marker (`ConfirmedCall.args_hash`) is SHA3-384 hex of the canonical arguments (96 characters). It was the first 8 bytes of SHA-256. Anything that recomputes the hash, including extra-tools reading `confirmed_call`, must use SHA3-384.
 
 The root workspace pins at the start of this stack were `lvz-tools` 0.1.3 and `lvz-memory` 0.3.3, the versions crates.io already served. Later notes below record the 0.18.17–0.18.20 bumps on main.
 

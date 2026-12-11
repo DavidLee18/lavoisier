@@ -147,8 +147,13 @@ const MAX_REQUIRED_TOOL_RETRIES: u32 = 1;
 /// The output budget a truncation retry never raises a round above.
 const TRUNCATION_RETRY_CEILING: u32 = 16_384;
 
-/// Room-facing text when every truncation retry is spent. The provider detail stays in the log.
-const TRUNCATION_ROOM_ERROR: &str = "The reply was cut off before a tool call. Please try again.";
+/// Room-facing text when every truncation retry is spent.
+///
+/// The leading `response incomplete` is the stable marker the Matrix notice
+/// classifier matches (`hit max_output_tokens` or `response incomplete`) to
+/// label the turn `OutputTruncated`. Budget and token counts stay in the log.
+const TRUNCATION_ROOM_ERROR: &str =
+    "response incomplete: The reply was cut off before a tool call. Please try again.";
 
 /// User turn appended when a required round is cut off before any tool call. The truncated
 /// assistant text is not stored and is not shown.
@@ -5472,6 +5477,7 @@ mod tests {
         let (_, err) = first_error(agent.run("check atx_state of singil")).await;
         let err = err.unwrap_or_default();
         assert!(err.contains(TRUNCATION_ROOM_ERROR), "{err}");
+        assert!(err.contains("response incomplete"), "{err}");
         assert!(!err.contains("max_output_tokens"), "{err}");
         // Off by default: exactly one call, no retry.
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);

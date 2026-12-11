@@ -409,8 +409,9 @@ max tokens with no tool call, doubling the output budget, at most twice and neve
 one nudge for exactly one tool call, and re-ask once; on xAI Responses, cancel the stream at the
 first `message` item before any function call and spend that same retry immediately — the re-ask is
 not cancelled early. When both are on, that same re-ask also doubles the budget. A round that is
-still incomplete after the retries surfaces `The reply was cut off before a tool call. Please try
-again.` The budget and token counts stay in the log.
+still incomplete after the retries surfaces `response incomplete: The reply was cut off
+before a tool call. Please try again.` The leading `response incomplete` is the marker the
+Matrix notice classifier matches. The budget and token counts stay in the log.
 
 The first round still sends `tool_choice=required`. A destructive call (`obs_streaming` stop, or
 any tool whose `requires_confirmation` is true) is not executed in the turn that asks. The model

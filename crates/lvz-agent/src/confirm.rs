@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use lvz_protocol::{live_probe, origin, ConfirmedCall, Event, Liveness, Origin};
 use serde_json::Value;
-use sha2::Digest;
+use sha3::{Digest, Sha3_384};
 
 /// One `[confirm.rule]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,14 +192,19 @@ pub fn take_if(
     ConfirmDecision::Ready(row)
 }
 
-/// Canonical hash of `args`, for [`ConfirmedCall`].
+/// SHA3-384 hex of the canonical JSON for [`ConfirmedCall`].
+///
+/// Both ends of this marker are ours, so the digest is SHA3-384 (96 hex
+/// characters), the same construction as the confirm-then-act pending hash.
+/// Callers that recompute it, including extra-tools reading `confirmed_call`,
+/// must use this digest and not the previous 8-byte SHA-256 prefix.
 pub fn args_hash(args: &Value) -> String {
-    let text = canonical(args);
-    let digest = sha2::Sha256::digest(text.as_bytes());
-    digest.iter().take(8).fold(String::new(), |mut acc, byte| {
-        acc.push_str(&format!("{byte:02x}"));
-        acc
-    })
+    let digest = Sha3_384::digest(canonical(args).as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
 }
 
 /// The marker for a stored execution.
@@ -350,5 +355,27 @@ mod tests {
             ConfirmDecision::Ready(_)
         ));
         configure(Vec::new(), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn args_hash_is_sha3_384_not_the_sha256_prefix() {
+        let args = json!({"b": 1, "a": "stop"});
+        let hash = args_hash(&args);
+        assert_eq!(hash.len(), 96, "{hash}");
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{hash}");
+        assert_eq!(hash, args_hash(&json!({"a": "stop", "b": 1})));
+        let digest = Sha3_384::digest(canonical(&args).as_bytes());
+        let mut expected = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            expected.push_str(&format!("{byte:02x}"));
+        }
+        assert_eq!(hash, expected);
+        let old = sha2::Sha256::digest(canonical(&args).as_bytes());
+        let mut old_prefix = String::new();
+        for byte in old.iter().take(8) {
+            old_prefix.push_str(&format!("{byte:02x}"));
+        }
+        assert_ne!(hash, old_prefix);
+        assert!(!hash.starts_with(&old_prefix), "{hash}");
     }
 }
