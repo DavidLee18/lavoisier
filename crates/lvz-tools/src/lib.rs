@@ -85,6 +85,28 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// Registered names, last registration winning, in first-registration order.
+    pub fn names(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        for tool in self.tools.iter().rev() {
+            let name = tool.name();
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    /// Whether the winning registration for `name` asks the agent to confirm before acting.
+    pub fn requires_confirmation(&self, name: &str) -> bool {
+        self.tools
+            .iter()
+            .rev()
+            .find(|tool| tool.name() == name)
+            .is_some_and(|tool| tool.requires_confirmation())
+    }
+
     /// Dispatch a call to the named tool. Last registration wins on duplicate names.
     pub async fn invoke(
         &self,

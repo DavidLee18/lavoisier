@@ -225,7 +225,7 @@ impl RespDecoder {
             }
             "response.incomplete" => {
                 log_terminal(v, "incomplete");
-                self.terminal(v, Some(StopReason::Other("incomplete".into())), out);
+                self.terminal(v, Some(incomplete_stop(v)), out);
             }
             "response.failed" => {
                 log_terminal(v, "failed");
@@ -691,6 +691,34 @@ fn log_terminal(v: &Value, status: &str) {
     );
 }
 
+/// `incomplete:<reason>` when the provider names one (`max_output_tokens`, `max_time_limit`,
+/// `max_prompt_tokens`). A missing reason stays `incomplete`.
+fn incomplete_stop(v: &Value) -> StopReason {
+    match incomplete_reason(v) {
+        Some(reason) => StopReason::Other(format!("incomplete:{reason}")),
+        None => StopReason::Other("incomplete".into()),
+    }
+}
+
+fn incomplete_reason(v: &Value) -> Option<String> {
+    let reason = v
+        .get("response")
+        .and_then(|response| response.get("incomplete_details"))
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let clean: String = reason
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(64)
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
 fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key)?.as_str()
 }
@@ -802,5 +830,29 @@ mod tests {
             r#"{"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}},"output":[{"type":"function_call","id":"fc_2","call_id":"call_2","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}}"#,
         ]);
         assert_eq!(tool_shape(&events), ["start", "delta", "end", "done-tool"]);
+    }
+
+    #[test]
+    fn incomplete_keeps_max_output_time_and_prompt_reasons() {
+        for reason in ["max_output_tokens", "max_time_limit", "max_prompt_tokens"] {
+            let frame = format!(
+                r#"{{"type":"response.incomplete","response":{{"status":"incomplete","incomplete_details":{{"reason":"{reason}"}},"usage":{{"input_tokens":10,"output_tokens":2177,"output_tokens_details":{{"reasoning_tokens":2100}}}}}}}}"#
+            );
+            let events = decode(&[&frame]);
+            let stop = events.iter().find_map(|event| match event {
+                Event::Done(stop) => Some(stop.clone()),
+                _ => None,
+            });
+            assert_eq!(
+                stop,
+                Some(StopReason::Other(format!("incomplete:{reason}"))),
+                "{events:?}"
+            );
+            let usage = events.iter().find_map(|event| match event {
+                Event::Usage(usage) => Some(*usage),
+                _ => None,
+            });
+            assert_eq!(usage.map(|usage| usage.output_tokens), Some(2177));
+        }
     }
 }

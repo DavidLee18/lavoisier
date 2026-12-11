@@ -544,8 +544,14 @@ impl Config {
         // Boolean accuracy levers: the file can turn them on; an explicit `--flag` also turns
         // them on, so OR is the correct merge (neither can force-disable the other).
         cli.require_edit |= self.agent.require_edit.unwrap_or(false);
-        cli.truncation_retry |= self.agent.truncation_retry.unwrap_or(false);
-        cli.required_tool_retry |= self.agent.required_tool_retry.unwrap_or(false);
+        cli.truncation_retry_file = self.agent.truncation_retry;
+        cli.required_tool_retry_file = self.agent.required_tool_retry;
+        if self.agent.truncation_retry == Some(true) {
+            cli.truncation_retry = true;
+        }
+        if self.agent.required_tool_retry == Some(true) {
+            cli.required_tool_retry = true;
+        }
         cli.verify_and_fix |= self.agent.verify_and_fix.unwrap_or(false);
 
         // [gateway]
