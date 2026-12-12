@@ -1,0 +1,409 @@
+//! Confirm-then-act for destructive tool calls.
+//!
+//! The first model round of a turn forces [`ToolChoice::Required`](lvz_protocol::ToolChoice::Required).
+//! A model that wants to ask permission still has to call a tool, and it will call the destructive
+//! one in the same turn as the question. This module is the code gate: that call is not executed.
+//! `request_confirmation` is the tool that satisfies the forced choice without acting. The
+//! destructive call runs only on a later turn, after the user agrees, and only for the same
+//! arguments.
+//!
+//! `obs_streaming` stop is gated here so the tool crate does not have to change.
+//! Any other tool opts in with [`Tool::requires_confirmation`](lvz_protocol::Tool::requires_confirmation).
+//! Schedule, job, and already-confirmed origins are not gated.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+
+use async_trait::async_trait;
+use lvz_protocol::{origin, Origin, Tool, ToolError, ToolOutput};
+use lvz_tools::ToolRegistry;
+use serde_json::Value;
+use sha3::{Digest, Sha3_384};
+
+/// Tool the model calls to ask, instead of the destructive tool, while tool choice is required.
+pub const REQUEST_TOOL: &str = "request_confirmation";
+
+/// Appended to the system prompt when a gated tool is advertised.
+pub const SYSTEM_SUFFIX: &str =
+    "\n\nDestructive actions (a tool marked as requiring confirmation, \
+including `obs_streaming` stop) do not run in the turn that asks. The first round forces a tool \
+call. To ask, call `request_confirmation` with `tool` and `arguments`, write the question, and \
+stop. Do not call the destructive tool in that same turn. It runs only on a later turn, after the \
+user agrees, and only for those exact arguments.";
+
+/// One id per agent turn. A call stored under this id is not a prior confirmation.
+static NEXT_TURN: AtomicU64 = AtomicU64::new(1);
+
+struct Pending {
+    args_hash: String,
+    turn_id: u64,
+}
+
+static PENDING: LazyLock<Mutex<HashMap<(String, String), Pending>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The built-in ask tool. Invoking it does not run the target.
+pub struct RequestConfirmationTool;
+
+#[async_trait]
+impl Tool for RequestConfirmationTool {
+    fn name(&self) -> &str {
+        REQUEST_TOOL
+    }
+
+    fn description(&self) -> &str {
+        "Ask the user to confirm a destructive tool call. Does not run that tool. \
+Pass tool (name) and arguments (object). End the turn after this call."
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "tool": { "type": "string", "description": "Tool that must not run yet" },
+                "arguments": { "type": "object", "description": "Exact arguments for that tool" }
+            },
+            "required": ["tool", "arguments"]
+        })
+    }
+
+    async fn invoke(&self, args: Value) -> Result<ToolOutput, ToolError> {
+        let tool = args.get("tool").and_then(Value::as_str).unwrap_or("tool");
+        Ok(ToolOutput::ok(format!(
+            "confirmation requested for `{tool}`; it was not run"
+        )))
+    }
+}
+
+/// Next turn id. Call once per user turn, not once per model round.
+pub fn begin_turn() -> u64 {
+    NEXT_TURN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Latest human text in the transcript.
+pub fn user_text(history: &[lvz_protocol::Message]) -> String {
+    history
+        .iter()
+        .rev()
+        .find_map(|message| {
+            if message.role != lvz_protocol::Role::User {
+                return None;
+            }
+            let text = message.text();
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// True when this registry, after the allowlist, advertises a gated tool.
+pub fn advertised_needs_gate(
+    tools: &ToolRegistry,
+    allowed: Option<&std::collections::HashSet<String>>,
+) -> bool {
+    tools.names().into_iter().any(|name| {
+        if allowed.is_some_and(|set| !set.contains(name)) {
+            return false;
+        }
+        tools.requires_confirmation(name) || name == "obs_streaming"
+    })
+}
+
+/// `Some(message)` means do not invoke. `None` means invoke.
+pub fn hold_or_record(
+    session: &str,
+    turn_id: u64,
+    user_text: &str,
+    name: &str,
+    args: &Value,
+    assistant_text: &str,
+    marked: bool,
+) -> Option<String> {
+    if name == REQUEST_TOOL {
+        if let Some((tool, tool_args)) = requested_call(args) {
+            store(session, turn_id, &tool, &tool_args);
+        }
+        return Some(
+            "confirmation recorded; the tool was not run. Ask the user and end this turn."
+                .to_string(),
+        );
+    }
+    if !needs_confirmation(marked, name, args) || exempt_origin() {
+        return None;
+    }
+    if declines(user_text) {
+        clear(session, name);
+        return Some(format!("{name} was not run. The user declined."));
+    }
+    if !asks(assistant_text) {
+        if let Some(pending) = lookup(session, name) {
+            if pending.turn_id != turn_id
+                && pending.args_hash == args_hash(args)
+                && affirms(user_text)
+            {
+                clear(session, name);
+                return None;
+            }
+        }
+    }
+    store(session, turn_id, name, args);
+    Some(format!(
+        "not executed: `{name}` needs confirmation in a later message. Ask the user and stop. \
+Do not call it again this turn."
+    ))
+}
+
+/// Question to show when the model called the tool without asking.
+pub fn ask_line(name: &str) -> String {
+    format!("{name} was not run. Confirm this call? Reply yes to proceed.")
+}
+
+/// The assistant text is asking for permission.
+pub fn asks(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "하시겠습니까",
+        "할까요",
+        "확인해 주",
+        "please confirm",
+        "shall i",
+        "do you want",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn needs_confirmation(marked: bool, name: &str, args: &Value) -> bool {
+    if marked {
+        return true;
+    }
+    name == "obs_streaming" && !explicit_safe_action(args)
+}
+
+fn explicit_safe_action(args: &Value) -> bool {
+    if let Some(on) = args.get("streaming").and_then(Value::as_bool) {
+        return on;
+    }
+    let action = ["action", "command", "op", "operation"]
+        .iter()
+        .find_map(|key| args.get(*key).and_then(Value::as_str))
+        .unwrap_or("");
+    matches!(
+        action.to_ascii_lowercase().as_str(),
+        "start" | "status" | "info" | "get" | "list" | "on" | "play" | "resume"
+    )
+}
+
+fn exempt_origin() -> bool {
+    matches!(
+        origin(),
+        Origin::Schedule { .. } | Origin::Job { .. } | Origin::Confirmed { .. }
+    )
+}
+
+fn affirms(text: &str) -> bool {
+    if declines(text) {
+        return false;
+    }
+    let compact: String = text
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '.' | '!' | '?' | ',' | '。'))
+        .collect();
+    const YES: &[&str] = &[
+        "네",
+        "예",
+        "응",
+        "어",
+        "좋아",
+        "확인",
+        "진행",
+        "yes",
+        "y",
+        "ok",
+        "okay",
+        "confirm",
+        "proceed",
+        "doit",
+        "goahead",
+        "중단",
+        "중단해",
+        "중단해줘",
+        "종료",
+        "종료해",
+        "종료해줘",
+        "중지",
+        "중지해",
+    ];
+    if YES.iter().any(|word| compact == *word) {
+        return true;
+    }
+    // Short stems ("네", "y", "종료") match only the whole reply. A longer word may open
+    // a short reply ("yes please", "종료해줘" is itself an exact entry).
+    compact.chars().count() <= 24
+        && YES
+            .iter()
+            .any(|word| word.chars().count() >= 3 && compact.starts_with(word))
+}
+
+fn declines(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if [
+        "아니",
+        "아니요",
+        "아니오",
+        "취소",
+        "그만",
+        "하지 마",
+        "하지마",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+    {
+        return true;
+    }
+    if lower.contains("do not") {
+        return true;
+    }
+    // "no" is a word, not a substring of "now" or "know".
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .any(|word| matches!(word, "no" | "nope" | "cancel" | "don't" | "dont"))
+}
+
+fn requested_call(args: &Value) -> Option<(String, Value)> {
+    let tool = args.get("tool").and_then(Value::as_str)?;
+    if tool.is_empty() {
+        return None;
+    }
+    let tool_args = match args.get("arguments") {
+        Some(value) => value.clone(),
+        None => Value::Object(serde_json::Map::new()),
+    };
+    Some((tool.to_string(), tool_args))
+}
+
+fn store(session: &str, turn_id: u64, tool: &str, args: &Value) {
+    let mut table = PENDING.lock().unwrap_or_else(|err| err.into_inner());
+    table.insert(
+        (session.to_string(), tool.to_string()),
+        Pending {
+            args_hash: args_hash(args),
+            turn_id,
+        },
+    );
+}
+
+fn lookup(session: &str, tool: &str) -> Option<Pending> {
+    let table = PENDING.lock().unwrap_or_else(|err| err.into_inner());
+    table
+        .get(&(session.to_string(), tool.to_string()))
+        .map(|row| Pending {
+            args_hash: row.args_hash.clone(),
+            turn_id: row.turn_id,
+        })
+}
+
+fn clear(session: &str, tool: &str) {
+    let mut table = PENDING.lock().unwrap_or_else(|err| err.into_inner());
+    table.remove(&(session.to_string(), tool.to_string()));
+}
+
+fn args_hash(args: &Value) -> String {
+    let digest = Sha3_384::digest(canonical(args).as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn canonical(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (i, key) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                match serde_json::to_string(key) {
+                    Ok(encoded) => out.push_str(&encoded),
+                    Err(_) => out.push_str("\"\""),
+                }
+                out.push(':');
+                out.push_str(&canonical(&map[*key]));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical(item));
+            }
+            out.push(']');
+            out
+        }
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn obs_stop_is_gated_and_start_is_not() {
+        assert!(needs_confirmation(
+            false,
+            "obs_streaming",
+            &json!({"action": "stop"})
+        ));
+        assert!(needs_confirmation(false, "obs_streaming", &json!({})));
+        assert!(!needs_confirmation(
+            false,
+            "obs_streaming",
+            &json!({"action": "start"})
+        ));
+        assert!(needs_confirmation(true, "boom", &json!({})));
+        assert!(!needs_confirmation(false, "server_state", &json!({})));
+    }
+
+    #[test]
+    fn a_yes_affirms_and_the_original_command_does_not() {
+        assert!(affirms("네"));
+        assert!(affirms("yes"));
+        assert!(affirms("종료해줘"));
+        assert!(!affirms("신길동 방송 종료해줘"));
+        assert!(!affirms("어제 했어"));
+        assert!(declines("아니요"));
+        assert!(declines("no"));
+        assert!(!declines("now"));
+        assert!(!affirms("아니요"));
+    }
+
+    #[test]
+    fn the_incident_question_counts_as_asking() {
+        let text = "네, Sir. 신길 방송을 중단하시겠습니까? 확인해 주세요. (obs_streaming stop)";
+        assert!(asks(text));
+    }
+
+    #[test]
+    fn argument_hash_ignores_key_order() {
+        assert_eq!(
+            args_hash(&json!({"action": "stop", "room": "singil"})),
+            args_hash(&json!({"room": "singil", "action": "stop"}))
+        );
+    }
+}

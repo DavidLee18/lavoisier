@@ -172,26 +172,39 @@ struct Cli {
     #[arg(long)]
     require_edit: bool,
 
-    /// **Opt-in** (--agent / --serve): when a round ends incomplete or at `max_tokens` with no
-    /// tool call, re-ask it with the output budget doubled, at most twice and never above 16384,
-    /// instead of failing the turn. On xai-responses / grok-4.3, max_output_tokens caps visible
-    /// output only (reasoning and function-call tokens do not count). Usage.output_tokens is the
-    /// provider total including reasoning, so tokens used can exceed the budget without the cap
-    /// being spent. response.incomplete can also come from max_time_limit or max_prompt_tokens.
-    /// Spends more output tokens, so it is OFF by default (`[agent] truncation_retry`).
+    /// Re-ask a round that ends incomplete or at `max_tokens` with no tool call, doubling the
+    /// output budget, at most twice and never above 16384. On by default: grok-4.x counts
+    /// reasoning tokens inside `max_output_tokens`, so a 2048 cap can end before the tool call.
+    /// `response.incomplete` can also be `max_time_limit` or `max_prompt_tokens`. Spent retries
+    /// tell the room the reply was cut off. `[agent] truncation_retry = false` or
+    /// `--no-truncation-retry` turns it off.
     #[arg(long)]
     truncation_retry: bool,
 
-    /// **Opt-in** (--agent / --serve): when a round sent with `tool_choice=required` ends
-    /// incomplete or at `max_tokens` with no tool call, drop that prose and re-ask once for
-    /// exactly one tool call, at the same output budget. On the xAI Responses stream the same
-    /// flag cancels the body at the first `message` item if no function call has been seen
-    /// yet (reasoning does not cancel) and spends that one retry immediately. The re-ask is
-    /// not cancelled early. If `--truncation-retry` is also set, that same re-ask also doubles
-    /// the budget (same ceiling, at most two doubles). An `auto` round is not retried by this
-    /// flag. OFF by default (`[agent] required_tool_retry`).
+    /// Do not re-ask a truncated round. Overrides `[agent] truncation_retry`.
+    #[arg(long)]
+    no_truncation_retry: bool,
+
+    /// When a `tool_choice=required` round ends incomplete or at `max_tokens` with no tool call,
+    /// drop that prose and re-ask once for exactly one tool call. On by default, together with
+    /// truncation retry (that re-ask also doubles the budget). On the xAI Responses stream this
+    /// also cancels the body at the first `message` item if no function call has been seen yet
+    /// (reasoning does not cancel). `[agent] required_tool_retry = false` or
+    /// `--no-required-tool-retry` turns it off.
     #[arg(long)]
     required_tool_retry: bool,
+
+    /// Do not re-ask a required round that produced no tool call.
+    #[arg(long)]
+    no_required_tool_retry: bool,
+
+    /// `[agent] truncation_retry` when the key is present. Not a CLI flag.
+    #[arg(skip)]
+    truncation_retry_file: Option<bool>,
+
+    /// `[agent] required_tool_retry` when the key is present. Not a CLI flag.
+    #[arg(skip)]
+    required_tool_retry_file: Option<bool>,
 
     /// **Accuracy lever, opt-in** (--agent mode): verify-and-fix — when finishing, if --verify-cmd
     /// fails, feed the failure back and keep fixing (bounded) instead of shipping an incomplete
@@ -1907,6 +1920,25 @@ fn arm_jobs(config: &Config, cli: &Cli) {
     lvz_agent::jobs::configure_ext(store, artifact, timeout, config.jobs.recover_on_signal, fs);
 }
 
+/// Truncation retry and the required-tool nudge. On unless a flag or the config file turns them off.
+fn retry_switches(cli: &Cli) -> (bool, bool) {
+    let truncation = if cli.no_truncation_retry {
+        false
+    } else if cli.truncation_retry {
+        true
+    } else {
+        cli.truncation_retry_file.unwrap_or(true)
+    };
+    let required = if cli.no_required_tool_retry {
+        false
+    } else if cli.required_tool_retry {
+        true
+    } else {
+        cli.required_tool_retry_file.unwrap_or(true)
+    };
+    (truncation, required)
+}
+
 /// Build the tool-using [`Agent`] from the CLI config. Shared by `--agent` (one-shot) and
 /// `--serve` (gateway) so both drive an identically-configured agent core. The tool set comes
 /// from [`build_tool_registry`].
@@ -1939,8 +1971,9 @@ fn build_agent(
     config = config.with_budget_awareness(cli.budget_awareness || converge);
     // Accuracy levers stay opt-in (efficiency-by-default): only on when explicitly requested.
     config = config.with_require_edit(cli.require_edit);
-    config = config.with_truncation_retry(cli.truncation_retry);
-    config = config.with_required_tool_retry(cli.required_tool_retry);
+    let (truncation_retry, required_tool_retry) = retry_switches(cli);
+    config = config.with_truncation_retry(truncation_retry);
+    config = config.with_required_tool_retry(required_tool_retry);
     config = config.with_verify_and_fix(cli.verify_and_fix);
     if let Some(tb) = cli.thinking_budget {
         config = config.with_forced_thinking(tb.into());
@@ -2207,6 +2240,30 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncation_retries_are_on_unless_opted_out() {
+        use clap::Parser;
+        let cli = Cli::parse_from(["lav"]);
+        assert_eq!(retry_switches(&cli), (true, true));
+
+        let cli = Cli::parse_from(["lav", "--no-truncation-retry", "--no-required-tool-retry"]);
+        assert_eq!(retry_switches(&cli), (false, false));
+
+        let mut cli = Cli::parse_from(["lav"]);
+        let cfg: Config =
+            toml::from_str("[agent]\ntruncation_retry = false\nrequired_tool_retry = false\n")
+                .unwrap();
+        cfg.apply_to(&mut cli);
+        assert_eq!(retry_switches(&cli), (false, false));
+
+        let mut cli = Cli::parse_from(["lav", "--truncation-retry"]);
+        cfg.apply_to(&mut cli);
+        assert!(
+            retry_switches(&cli).0,
+            "an explicit flag stays on when the file says false"
+        );
+    }
 
     #[test]
     fn http_tool_policy_reads_the_matrix_maps() {

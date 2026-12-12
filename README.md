@@ -378,10 +378,10 @@ live-ops summary round sends `none`.
 
 xAI has **three transports**: `--provider xai` (`/chat/completions`), `xai-grpc` (native gRPC), and
 `xai-responses` (the Responses API). Provider-run tools exist **only** on `xai-responses` — Live
-Search on `/chat/completions` has been 410 Gone since 2026-01-12. Note that `xai-responses` does not
-honour `--max-tokens` as a ceiling on reasoning tokens: the field is sent, but a 512-token cap has
-been seen returning 1273 output tokens, so `--budget` (cost-weighted, output at ~5x) is the firmer
-control there.
+Search on `/chat/completions` has been 410 Gone since 2026-01-12. On `xai-responses`,
+`max_output_tokens` counts reasoning tokens as well as visible text. Grok 3 and Grok 4 requests
+add an 8192-token reserve to the configured `--max-tokens` so reasoning cannot spend the whole
+cap before a tool call. `--budget` (cost-weighted, output at ~5x) remains the spend ceiling.
 
 Provider-run (server-side) tools: `--server-tools <NAMES>` (comma-separated, repeatable) —
 `web_search` · `web_fetch` · `code_execution` · `x_search` · `collections_search` · `url_context`.
@@ -399,14 +399,25 @@ success gate, e.g. `cargo test`) · `--tune-state <path>` (persist learned profi
 Accuracy levers (opt-in — Lavoisier is efficient by default, so these trade cost for completion and
 are **off** unless asked for): `--require-edit` (don't let an edit task finish having changed nothing)
 · `--verify-and-fix` (when finishing, if `--verify-cmd` fails, feed the failure back and keep fixing,
-bounded — best with a real test gate) · `--truncation-retry` (re-ask a round that ends incomplete or
-at max tokens with no tool call, doubling the output budget, at most twice and never above 16384) ·
-`--required-tool-retry` (when that round was `tool_choice=required`, drop the prose, append one nudge
-for exactly one tool call, and re-ask once at the same budget; on xAI Responses, cancel the stream
-at the first `message` item before any function call and spend that same retry immediately — the
-re-ask is not cancelled early; if `--truncation-retry` is also on, that same re-ask also doubles
-the budget). `[agent]` denies unknown keys, so set
-`required_tool_retry` only on a build that knows the field.
+bounded — best with a real test gate).
+
+Truncation recovery is **on** unless `--no-truncation-retry` or `--no-required-tool-retry` (or
+`[agent] truncation_retry = false` / `required_tool_retry = false`). `--truncation-retry` re-asks a
+round that ends incomplete (`max_output_tokens`, `max_time_limit`, or `max_prompt_tokens`) or at
+max tokens with no tool call, doubling the output budget, at most twice and never above 16384.
+`--required-tool-retry` applies when that round was `tool_choice=required`: drop the prose, append
+one nudge for exactly one tool call, and re-ask once; on xAI Responses, cancel the stream at the
+first `message` item before any function call and spend that same retry immediately — the re-ask is
+not cancelled early. When both are on, that same re-ask also doubles the budget. A round that is
+still incomplete after the retries surfaces `response incomplete: The reply was cut off
+before a tool call. Please try again.` The leading `response incomplete` is the marker the
+Matrix notice classifier matches. The budget and token counts stay in the log.
+
+The first round still sends `tool_choice=required`. A destructive call (`obs_streaming` stop, or
+any tool whose `requires_confirmation` is true) is not executed in the turn that asks. The model
+can call the built-in `request_confirmation` tool to satisfy the required choice without acting;
+the action runs on a later turn only after the user affirms that exact call. Scheduled and
+already-confirmed origins are exempt.
 
 Gateway: `--api-key <KEY>` (repeatable) · `--rate-limit <N per 60s>`.
 

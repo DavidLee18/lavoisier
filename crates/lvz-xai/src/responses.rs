@@ -13,9 +13,12 @@
 //! the body is dropped at the first `message` item before any `function_call`. That bit is
 //! not copied into the JSON body.
 //!
-//! Note that `max_output_tokens` does **not** bound reasoning tokens — a 512-token ceiling has been
-//! observed returning 1273 output tokens. The field is sent; the provider does not honour it as a
-//! ceiling. Budget accordingly.
+//! On grok-3 / grok-4, `max_output_tokens` **includes reasoning tokens**. A cap equal to the
+//! caller's visible budget (the CLI default 2048) can be spent on reasoning before any function
+//! call, and the stream ends `response.incomplete` with `incomplete_details.reason =
+//! max_output_tokens`. [`effective_max_output`] adds [`REASONING_OUTPUT_RESERVE`] on top of the
+//! requested budget for those models so the requested budget remains available for the tool call.
+//! The same terminal event can also be `max_time_limit` or `max_prompt_tokens`.
 //!
 //! Each request logs an `info` summary (`model`, `reasoning` effort or `omitted`, advertised
 //! tool names, input item kinds) and a `debug` redacted JSON body. The stream logs `response.id`,
@@ -214,7 +217,7 @@ pub(crate) fn build_body(nreq: &Negotiated<XaiResponsesCaps>) -> Value {
         "model": req.model,
         "stream": true,
         "input": input_items(&req.messages),
-        "max_output_tokens": req.max_tokens,
+        "max_output_tokens": effective_max_output(&req.model, req.max_tokens),
     });
     if let Some(sp) = &req.system {
         body["instructions"] = json!(sp.text);
@@ -239,6 +242,24 @@ pub(crate) fn build_body(nreq: &Negotiated<XaiResponsesCaps>) -> Value {
         body["tools"] = json!(tools);
     }
     body
+}
+
+/// Extra `max_output_tokens` added for grok-3 / grok-4. Reasoning tokens are inside that cap,
+/// so the caller's budget stays available for visible text and the tool call.
+pub(crate) const REASONING_OUTPUT_RESERVE: u32 = 8_192;
+
+fn is_reasoning_model(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.contains("grok-3") || model.contains("grok-4")
+}
+
+/// Wire cap: the requested budget, plus [`REASONING_OUTPUT_RESERVE`] on a reasoning model.
+fn effective_max_output(model: &str, requested: u32) -> u32 {
+    if is_reasoning_model(model) {
+        requested.saturating_add(REASONING_OUTPUT_RESERVE)
+    } else {
+        requested
+    }
 }
 
 /// `low` or `high` — xAI's only two reasoning efforts.
@@ -524,6 +545,9 @@ mod tests {
     #[test]
     fn the_body_uses_the_responses_field_names_not_chat_completions() {
         let mut r = base();
+        // grok-2 is not a reasoning model, so the cap is the requested budget. grok-4.x is
+        // covered by `reasoning_models_keep_a_tool_call_budget_above_the_requested_cap`.
+        r.model = "grok-2".into();
         r.system = Some(SystemPrompt {
             text: "be terse".into(),
             cache: false,
@@ -537,6 +561,27 @@ mod tests {
         assert_eq!(b["max_output_tokens"], 256);
         assert!(b.get("max_tokens").is_none(), "{b}");
         assert_eq!(b["stream"], true);
+    }
+
+    #[test]
+    fn reasoning_models_keep_a_tool_call_budget_above_the_requested_cap() {
+        let mut r = ChatRequest::new("grok-4.3");
+        r.max_tokens = 2048;
+        r.messages = vec![Message::user("신길동 방송 종료해줘")];
+        let b = build_body(&negotiated(r));
+        let cap = b["max_output_tokens"].as_u64().unwrap_or(0);
+        assert!(
+            cap >= u64::from(2048 + REASONING_OUTPUT_RESERVE),
+            "reasoning tokens are inside max_output_tokens; the wire cap must leave the requested budget for the tool call, got {cap}"
+        );
+        let mut plain = ChatRequest::new("grok-2");
+        plain.max_tokens = 2048;
+        plain.messages = vec![Message::user("hi")];
+        assert_eq!(
+            build_body(&negotiated(plain))["max_output_tokens"],
+            2048,
+            "a non-reasoning model keeps the requested cap"
+        );
     }
 
     #[test]

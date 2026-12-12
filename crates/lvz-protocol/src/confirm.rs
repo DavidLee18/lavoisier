@@ -44,7 +44,7 @@ pub fn live_probe() -> Option<Arc<dyn LiveProbe>> {
 pub struct ConfirmedCall {
     /// Tool name.
     pub tool: String,
-    /// Hash of the canonical arguments.
+    /// SHA3-384 hex of the canonical arguments.
     pub args_hash: String,
 }
 
