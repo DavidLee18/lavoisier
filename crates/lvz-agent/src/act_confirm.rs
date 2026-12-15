@@ -198,6 +198,16 @@ fn hold_confirmation(
             run: None,
         };
     };
+    // A repeated request_confirmation after "no" must drop the pending target.
+    // Storing again would let the next "Yes" release the stop the user refused.
+    if declines(user_text) {
+        clear(session, &tool);
+        return Hold {
+            message: format!("{tool} was not run. The user declined."),
+            ask_about: None,
+            run: None,
+        };
+    }
     if !asks(assistant_text) {
         if let Some(pending) = lookup(session, &tool) {
             if pending.turn_id != turn_id
@@ -553,5 +563,55 @@ mod tests {
         .expect("the Korean reply does not release");
         assert!(hold.run.is_none());
         assert_eq!(hold.ask_about.as_deref(), Some("server_broadcast"));
+    }
+
+    #[test]
+    fn a_declined_confirmation_is_not_released_by_a_later_yes() {
+        let ask = json!({
+            "tool": "server_broadcast",
+            "arguments": {"action": "stop", "room": "centre"}
+        });
+        let stop = json!({"action": "stop", "room": "centre"});
+        for reply in ["no", "아니", "아니요"] {
+            assert!(declines(reply), "{reply}");
+            let session = format!("unit-decline-{reply}");
+            let asked = begin_turn();
+            let hold = hold_or_record(
+                &session,
+                asked,
+                "센터 방송 종료해줘",
+                REQUEST_TOOL,
+                &ask,
+                "방송 종료는 실행 전 확인이 필요하므로",
+                false,
+            )
+            .expect("the ask is held");
+            assert!(hold.run.is_none());
+
+            let declined = begin_turn();
+            let hold = hold_or_record(&session, declined, reply, REQUEST_TOOL, &ask, "", false)
+                .expect("the decline is held");
+            assert!(hold.run.is_none(), "{reply}");
+            assert!(
+                !hold.message.contains("confirmation recorded"),
+                "{reply}: {hold:?}"
+            );
+
+            let agreed = begin_turn();
+            let hold = hold_or_record(&session, agreed, "Yes", REQUEST_TOOL, &ask, "", false)
+                .expect("yes after a decline does not run");
+            assert!(
+                hold.run.is_none(),
+                "{reply} must clear the pending stop, got {hold:?}"
+            );
+
+            // The Yes above is a new ask. A later affirmative can still run it.
+            let later = begin_turn();
+            let hold = hold_or_record(&session, later, "Yes", REQUEST_TOOL, &ask, "", false)
+                .expect("a fresh ask can be affirmed");
+            let run = hold.run.expect("the new confirmation runs");
+            assert_eq!(run.tool, "server_broadcast");
+            assert_eq!(run.args, stop);
+        }
     }
 }

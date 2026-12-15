@@ -8464,6 +8464,47 @@ fn target() -> u32 { helper() + 10 }
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_declined_confirmation_does_not_run_on_a_later_yes() {
+        let session = "centre-broadcast-decline";
+        let ask = centre_ask_json();
+        let (calls, _, tools) = centre_broadcast();
+
+        let first = ScriptedProvider::new(vec![tool_turn("c1", "request_confirmation", &ask)]);
+        let agent = Agent::new(first, tools.clone(), AgentConfig::default());
+        let (events, err) = first_error(agent.run_in_session(
+            vec![Message::user("센터 방송 종료해줘")],
+            None,
+            None,
+            session,
+        ))
+        .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let second = ScriptedProvider::new(vec![tool_turn("c2", "request_confirmation", &ask)]);
+        let agent = Agent::new(second, tools.clone(), AgentConfig::default());
+        let (events, err) =
+            first_error(agent.run_in_session(vec![Message::user("no")], None, None, session)).await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let third = ScriptedProvider::new(vec![
+            tool_turn("c3", "request_confirmation", &ask),
+            end_turn("did not stop"),
+        ]);
+        let agent = Agent::new(third, tools, AgentConfig::default());
+        let (events, err) =
+            first_error(agent.run_in_session(vec![Message::user("Yes")], None, None, session))
+                .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "yes after a decline must not run the old stop"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn korean_reply_does_not_run_an_unconfirmed_broadcast_stop() {
         let (calls, _, tools) = centre_broadcast();
         let provider = ScriptedProvider::new(vec![
