@@ -53,6 +53,15 @@ help@crates.io.)
 Note: publishing is **public and effectively permanent** (a version can be yanked but not deleted).
 Bump only the crates whose source actually changed (and any crate that depends on a bumped crate, so its
 version requirement still resolves); leave the rest at their published version. Latest changed set
+(`v0.19.5`): **request confirmation loop** (#82). `request_confirmation` records the named tool;
+one later affirmative runs those arguments, and a decline clears the pending row. `lvz-agent`
+(0.2.1→**0.3.0** — public `hold_or_record` returns `Option<Hold>`),
+`lvz-memory` (0.4.0→**0.5.0** — `SessionAgent::new` takes `Agent`, and `^0.2.1` does not resolve
+0.3.0) and `lavoisier` (0.19.4→**0.19.5** — same `lvz-agent` requirement, and `^0.4.0` does not
+resolve `lvz-memory` 0.5.0). `lvz-protocol` stays **0.2.1** (comment only in `tool.rs`). Publish
+order: `lvz-agent` → `lvz-memory` → `lavoisier`. Other crates stay put. Do not tag or publish
+from the draft that introduces this note.
+Earlier changed set
 (`v0.19.3`): **job report JPEG**. `POST /v1/jobs/{id}` may include `image` (the first JPEG).
 `lvz-gw-http` (0.2.1→**0.3.0** — public `JobReport.image`; `ReportImageError::TooLarge` over
 `MAX_TOOL_IMAGE_BASE64`) and `lavoisier` (0.19.1→**0.19.3** — fills that field; `0.19.2` was never
