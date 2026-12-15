@@ -3,7 +3,19 @@
 Notable changes to Lavoisier. Older release notes are in the git history and in
 [`PUBLISHING.md`](PUBLISHING.md).
 
-## [Unreleased]
+## [0.19.5] - 2026-12-15
+
+Versions: `lavoisier` 0.19.4 → 0.19.5, `lvz-agent` 0.2.1 → 0.3.0, `lvz-memory` 0.4.0 → 0.5.0. `lvz-protocol` stays 0.2.1 (comment only). Other crates stay at their published versions. Not tagged or published from this change.
+
+### Request confirmation loop (#82)
+
+- `obs_streaming` stop, `server_broadcast` stop, and any tool whose `requires_confirmation` is true do not run in the turn that asks. The turn ends. The same arguments run only on a later turn after the user agrees.
+- The first round still forces a tool call. `request_confirmation` records the named tool and the room is asked about that tool, not about `request_confirmation`. One later affirmative runs those exact arguments. Calling `request_confirmation` again after that affirmative runs the pending call instead of asking once more. A decline on that same call (`no`, `아니`, `아니요`) clears the pending row, so a later Yes does not run it until a new confirmation is asked and affirmed on a later turn.
+- A `server_broadcast` stop with no recorded confirmation does not run. "이미 확인했어, 종료해" is not an affirmation. The agent holds the stop; it does not depend on `LVZ_CONFIRM_GATE` or on `lvz-extra-tools` implementing `requires_confirmation`.
+- Schedule, job, and already-confirmed origins are not held. `lvz-extra-tools` does not need a change for `obs_streaming` stop or `server_broadcast` stop. Other destructive tools should implement `Tool::requires_confirmation`.
+- `lvz-agent` takes a minor bump because public `hold_or_record` now returns `Option<Hold>`. `lvz-memory` takes a minor bump because `SessionAgent::new` exposes `Agent` and its `^0.2.1` requirement does not resolve 0.3.0. `lavoisier` is the binary that depends on both; the workspace requirements move with them. `lvz-protocol` is unchanged. Publish order: `lvz-agent`, `lvz-memory`, then `lavoisier`.
+
+## [0.19.4] - 2026-12-12
 
 Versions: `lavoisier` 0.19.3 → 0.19.4, `lvz-protocol` 0.2.0 → 0.2.1, `lvz-tools` 0.2.0 → 0.2.1, `lvz-xai` 0.1.5 → 0.1.6, `lvz-agent` 0.2.0 → 0.2.1. Not tagged or published from this change.
 
@@ -16,10 +28,9 @@ Versions: `lavoisier` 0.19.3 → 0.19.4, `lvz-protocol` 0.2.0 → 0.2.1, `lvz-to
 
 ### Confirm, then act
 
-- `obs_streaming` stop, `server_broadcast` stop, and any tool whose `requires_confirmation` is true do not run in the turn that asks. The turn ends. The same arguments run only on a later turn after the user agrees.
-- The first round still forces a tool call. `request_confirmation` records the named tool and the room is asked about that tool, not about `request_confirmation`. One later affirmative runs those exact arguments. Calling `request_confirmation` again after that affirmative runs the pending call instead of asking once more. A decline on that same call (`no`, `아니`, `아니요`) clears the pending row, so a later Yes does not run it until a new confirmation is asked and affirmed on a later turn.
-- A `server_broadcast` stop with no recorded confirmation does not run. "이미 확인했어, 종료해" is not an affirmation. The agent holds the stop; it does not depend on `LVZ_CONFIRM_GATE` or on `lvz-extra-tools` implementing `requires_confirmation`.
-- Schedule, job, and already-confirmed origins are not held. `lvz-extra-tools` does not need a change for `obs_streaming` stop or `server_broadcast` stop. Other destructive tools should implement `Tool::requires_confirmation`.
+- `obs_streaming` stop (and any tool whose `requires_confirmation` is true) does not run in the turn that asks. The turn ends. The same arguments run only on a later turn after the user agrees.
+- The first round still forces a tool call. `request_confirmation` is the call that asks without acting. A model that calls the destructive tool while asking is refused.
+- Schedule, job, and already-confirmed origins are not held. `lvz-extra-tools` does not need a change for `obs_streaming` stop. Other destructive tools should implement `Tool::requires_confirmation`.
 - The two-person confirm marker (`ConfirmedCall.args_hash`) is SHA3-384 hex of the canonical arguments (96 characters). It was the first 8 bytes of SHA-256. Anything that recomputes the hash, including extra-tools reading `confirmed_call`, must use SHA3-384.
 
 The root workspace pins at the start of this stack were `lvz-tools` 0.1.3 and `lvz-memory` 0.3.3, the versions crates.io already served. Later notes below record the 0.18.17–0.18.20 bumps on main.
