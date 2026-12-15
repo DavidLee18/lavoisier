@@ -33,10 +33,11 @@
 //! max-token message with no tool call is re-asked when
 //! [`AgentConfig::required_tool_retry`] or [`AgentConfig::truncation_retry`] is on (the CLI
 //! turns both on). When the retries are spent the room gets a short sentence, not the
-//! provider detail. A destructive call (`obs_streaming` stop, or
+//! provider detail. A destructive call (`obs_streaming` stop, `server_broadcast` stop, or
 //! [`Tool::requires_confirmation`](lvz_protocol::Tool::requires_confirmation)) is not executed
-//! in the turn that asks; `request_confirmation` is the tool that satisfies the forced
-//! tool choice. The call runs on a later turn after the user agrees.
+//! in the turn that asks. `request_confirmation` records the target and the room is asked about
+//! that target. The same arguments run on a later turn after the user agrees, including when the
+//! model calls `request_confirmation` again instead of the target.
 //! With required-tool retry on, a Responses stream that yields a `message` item before any
 //! function call is cancelled immediately and that same one-shot retry is spent; reasoning
 //! items do not cancel it. Text and thinking from a discarded round-trip are not forwarded.
@@ -1754,11 +1755,15 @@ async fn run_loop(
             let args = apply_knobs_to_args(&call.name, original_args, &knobs);
             // Defence in depth: even though a disallowed tool isn't advertised, refuse to run one
             // if the model calls it anyway (hallucinated/provider-side name) under a turn allowlist.
-            let block = if allowed_tools
+            enum Next {
+                Block(ContentBlock),
+                Invoke { name: String, args: Value },
+            }
+            let next = if allowed_tools
                 .as_ref()
                 .is_some_and(|set| !set.contains(&call.name))
             {
-                ContentBlock::ToolResult {
+                Next::Block(ContentBlock::ToolResult {
                     tool_use_id: call.id.clone(),
                     content: format!(
                         "tool error: '{}' is not permitted in this context",
@@ -1766,7 +1771,7 @@ async fn run_loop(
                     ),
                     is_error: true,
                     images: Vec::new(),
-                }
+                })
             } else if let Some(ToolDecision::Deny(reason)) = match &tool_gate {
                 // Interactive approval (e.g. the TUI's "allow this edit?"). A denial is fed back to
                 // the model as a recoverable error result, exactly like a permission block — the turn
@@ -1774,13 +1779,13 @@ async fn run_loop(
                 Some(gate) => Some(gate.review(&call.name, &args).await),
                 None => None,
             } {
-                ContentBlock::ToolResult {
+                Next::Block(ContentBlock::ToolResult {
                     tool_use_id: call.id.clone(),
                     content: format!("tool `{}` denied: {reason}", call.name),
                     is_error: true,
                     images: Vec::new(),
-                }
-            } else if let Some(message) = act_confirm::hold_or_record(
+                })
+            } else if let Some(hold) = act_confirm::hold_or_record(
                 &session,
                 confirm_turn,
                 &confirm_user,
@@ -1789,145 +1794,185 @@ async fn run_loop(
                 &turn.text,
                 tools.requires_confirmation(&call.name),
             ) {
-                awaiting_confirm = true;
-                let _ = tx.unbounded_send(Ok(Event::Notice(format!(
-                    "{} was not run; waiting for confirmation",
-                    call.name
-                ))));
-                if !act_confirm::asks(&turn.text) {
-                    let _ =
-                        tx.unbounded_send(Ok(Event::TextDelta(act_confirm::ask_line(&call.name))));
-                }
-                ContentBlock::ToolResult {
-                    tool_use_id: call.id.clone(),
-                    content: message,
-                    is_error: true,
-                    images: Vec::new(),
-                }
-            } else if let Some((message, event)) =
-                confirm::intercept(&session, &call.name, &args).await
-            {
-                let _ = tx.unbounded_send(Ok(event));
-                ContentBlock::ToolResult {
-                    tool_use_id: call.id.clone(),
-                    content: message,
-                    is_error: true,
-                    images: Vec::new(),
-                }
-            } else {
-                // Log the real run (name only — never args, file contents, or secrets) so a
-                // structured call and a prose-only claim are distinguishable in CloudWatch.
-                tracing::info!(tool = %call.name, "running structured tool call");
-                let parent = if detached {
-                    jobs::session_parent(&session)
-                } else {
-                    cancel.clone()
-                };
-                match jobs::scoped_invoke(
-                    &session,
-                    &parent,
-                    invoke_forwarding(&tools, &call.name, args, tx),
-                )
-                .await
-                {
-                    Ok(out) => {
-                        if let Some(job) = out.accepted.clone() {
-                            let tracked = if jobs::global().contains(&job.id) {
-                                Ok(())
-                            } else {
-                                jobs::global()
-                                    .reserve(
-                                        &session,
-                                        &call.name,
-                                        job.id.clone(),
-                                        job.estimated_seconds,
-                                        &cancel,
-                                    )
-                                    .map(|_| ())
-                            };
-                            match tracked {
-                                Ok(()) => {
-                                    let _ = tx.unbounded_send(Ok(Event::Notice(
-                                        jobs::accept_notice(&call.name, &job.id),
-                                    )));
-                                    ContentBlock::ToolResult {
-                                        tool_use_id: call.id.clone(),
-                                        content: jobs::placeholder(&job.id),
-                                        is_error: false,
-                                        images: Vec::new(),
-                                    }
-                                }
-                                Err(err) => ContentBlock::ToolResult {
-                                    tool_use_id: call.id.clone(),
-                                    content: format!("tool error: {err}"),
-                                    is_error: true,
-                                    images: Vec::new(),
-                                },
-                            }
-                        } else if let Some(pending) = out.pending.clone() {
-                            // Legacy poll protocol on the chat path: the host polls. The model
-                            // gets the placeholder, not a request to call `poll_*`. The schedule
-                            // path never enters this loop, so it still polls inline.
-                            match jobs::promote_pending(
-                                &session,
-                                &call.name,
-                                &pending,
-                                &cancel,
-                                tools.clone(),
-                            ) {
-                                Ok(id) => {
-                                    let _ = tx.unbounded_send(Ok(Event::Notice(
-                                        jobs::accept_notice(&call.name, &id),
-                                    )));
-                                    ContentBlock::ToolResult {
-                                        tool_use_id: call.id.clone(),
-                                        content: jobs::placeholder(&id),
-                                        is_error: false,
-                                        images: Vec::new(),
-                                    }
-                                }
-                                Err(err) => ContentBlock::ToolResult {
-                                    tool_use_id: call.id.clone(),
-                                    content: format!("tool error: {err}"),
-                                    is_error: true,
-                                    images: Vec::new(),
-                                },
-                            }
-                        } else {
-                            // Record the pre-truncation size for counterfactual truncate-knob crediting.
-                            let len = out.content.len();
-                            max_result_bytes = Some(max_result_bytes.map_or(len, |m| m.max(len)));
-                            made_real_edit |= out.changed && is_edit_tool(&call.name);
-                            let mut content = truncate(&out.content, knobs.truncate_bytes);
-                            let images = lvz_protocol::admit_tool_images(&mut content, out.images);
-                            if !images.is_empty() {
-                                tracing::info!(
-                                    tool = %call.name,
-                                    n = images.len(),
-                                    media_type = images[0].media_type.as_str(),
-                                    base64_len = images[0].data.len(),
-                                    "tool result image admitted"
-                                );
-                                let _ = tx.unbounded_send(Ok(Event::ToolResultImages {
-                                    id: call.id.clone(),
-                                    name: call.name.clone(),
-                                    images: images.clone(),
-                                }));
-                            }
-                            ContentBlock::ToolResult {
-                                tool_use_id: call.id.clone(),
-                                content,
-                                is_error: out.is_error,
-                                images,
-                            }
+                if let Some(run) = hold.run {
+                    if allowed_tools
+                        .as_ref()
+                        .is_some_and(|set| !set.contains(&run.tool))
+                    {
+                        Next::Block(ContentBlock::ToolResult {
+                            tool_use_id: call.id.clone(),
+                            content: format!(
+                                "tool error: '{}' is not permitted in this context",
+                                run.tool
+                            ),
+                            is_error: true,
+                            images: Vec::new(),
+                        })
+                    } else {
+                        let _ = tx.unbounded_send(Ok(Event::Notice(format!(
+                            "{} confirmed; running",
+                            run.tool
+                        ))));
+                        Next::Invoke {
+                            name: run.tool,
+                            args: run.args,
                         }
                     }
-                    Err(e) => ContentBlock::ToolResult {
+                } else {
+                    awaiting_confirm = true;
+                    if let Some(subject) = hold.ask_about.as_deref() {
+                        let _ = tx.unbounded_send(Ok(Event::Notice(format!(
+                            "{subject} was not run; waiting for confirmation"
+                        ))));
+                        if !act_confirm::asks(&turn.text) {
+                            let _ = tx.unbounded_send(Ok(Event::TextDelta(act_confirm::ask_line(
+                                subject,
+                            ))));
+                        }
+                    }
+                    Next::Block(ContentBlock::ToolResult {
                         tool_use_id: call.id.clone(),
-                        content: format!("tool error: {e}"),
+                        content: hold.message,
                         is_error: true,
                         images: Vec::new(),
-                    },
+                    })
+                }
+            } else {
+                Next::Invoke {
+                    name: call.name.clone(),
+                    args,
+                }
+            };
+            let block = match next {
+                Next::Block(block) => block,
+                Next::Invoke { name, args } => {
+                    if let Some((message, event)) = confirm::intercept(&session, &name, &args).await
+                    {
+                        let _ = tx.unbounded_send(Ok(event));
+                        ContentBlock::ToolResult {
+                            tool_use_id: call.id.clone(),
+                            content: message,
+                            is_error: true,
+                            images: Vec::new(),
+                        }
+                    } else {
+                        // Log the real run (name only — never args, file contents, or secrets) so a
+                        // structured call and a prose-only claim are distinguishable in CloudWatch.
+                        tracing::info!(tool = %name, "running structured tool call");
+                        let parent = if detached {
+                            jobs::session_parent(&session)
+                        } else {
+                            cancel.clone()
+                        };
+                        match jobs::scoped_invoke(
+                            &session,
+                            &parent,
+                            invoke_forwarding(&tools, &name, args, tx),
+                        )
+                        .await
+                        {
+                            Ok(out) => {
+                                if let Some(job) = out.accepted.clone() {
+                                    let tracked = if jobs::global().contains(&job.id) {
+                                        Ok(())
+                                    } else {
+                                        jobs::global()
+                                            .reserve(
+                                                &session,
+                                                &name,
+                                                job.id.clone(),
+                                                job.estimated_seconds,
+                                                &cancel,
+                                            )
+                                            .map(|_| ())
+                                    };
+                                    match tracked {
+                                        Ok(()) => {
+                                            let _ = tx.unbounded_send(Ok(Event::Notice(
+                                                jobs::accept_notice(&name, &job.id),
+                                            )));
+                                            ContentBlock::ToolResult {
+                                                tool_use_id: call.id.clone(),
+                                                content: jobs::placeholder(&job.id),
+                                                is_error: false,
+                                                images: Vec::new(),
+                                            }
+                                        }
+                                        Err(err) => ContentBlock::ToolResult {
+                                            tool_use_id: call.id.clone(),
+                                            content: format!("tool error: {err}"),
+                                            is_error: true,
+                                            images: Vec::new(),
+                                        },
+                                    }
+                                } else if let Some(pending) = out.pending.clone() {
+                                    // Legacy poll protocol on the chat path: the host polls. The model
+                                    // gets the placeholder, not a request to call `poll_*`. The schedule
+                                    // path never enters this loop, so it still polls inline.
+                                    match jobs::promote_pending(
+                                        &session,
+                                        &name,
+                                        &pending,
+                                        &cancel,
+                                        tools.clone(),
+                                    ) {
+                                        Ok(id) => {
+                                            let _ = tx.unbounded_send(Ok(Event::Notice(
+                                                jobs::accept_notice(&name, &id),
+                                            )));
+                                            ContentBlock::ToolResult {
+                                                tool_use_id: call.id.clone(),
+                                                content: jobs::placeholder(&id),
+                                                is_error: false,
+                                                images: Vec::new(),
+                                            }
+                                        }
+                                        Err(err) => ContentBlock::ToolResult {
+                                            tool_use_id: call.id.clone(),
+                                            content: format!("tool error: {err}"),
+                                            is_error: true,
+                                            images: Vec::new(),
+                                        },
+                                    }
+                                } else {
+                                    // Record the pre-truncation size for counterfactual truncate-knob crediting.
+                                    let len = out.content.len();
+                                    max_result_bytes =
+                                        Some(max_result_bytes.map_or(len, |m| m.max(len)));
+                                    made_real_edit |= out.changed && is_edit_tool(&name);
+                                    let mut content = truncate(&out.content, knobs.truncate_bytes);
+                                    let images =
+                                        lvz_protocol::admit_tool_images(&mut content, out.images);
+                                    if !images.is_empty() {
+                                        tracing::info!(
+                                            tool = %name,
+                                            n = images.len(),
+                                            media_type = images[0].media_type.as_str(),
+                                            base64_len = images[0].data.len(),
+                                            "tool result image admitted"
+                                        );
+                                        let _ = tx.unbounded_send(Ok(Event::ToolResultImages {
+                                            id: call.id.clone(),
+                                            name: name.clone(),
+                                            images: images.clone(),
+                                        }));
+                                    }
+                                    ContentBlock::ToolResult {
+                                        tool_use_id: call.id.clone(),
+                                        content,
+                                        is_error: out.is_error,
+                                        images,
+                                    }
+                                }
+                            }
+                            Err(e) => ContentBlock::ToolResult {
+                                tool_use_id: call.id.clone(),
+                                content: format!("tool error: {e}"),
+                                is_error: true,
+                                images: Vec::new(),
+                            },
+                        }
+                    }
                 }
             };
             results.push(block);
@@ -8187,6 +8232,387 @@ fn target() -> u32 { helper() + 10 }
             None,
             None,
             "confirm-schedule",
+            None,
+            Some(Origin::Schedule {
+                job: "broadcast".into(),
+            }),
+        ))
+        .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "schedule runs the stop");
+    }
+
+    struct CentreBroadcast {
+        calls: Arc<AtomicUsize>,
+        seen: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait]
+    impl Tool for CentreBroadcast {
+        fn name(&self) -> &str {
+            "server_broadcast"
+        }
+        fn description(&self) -> &str {
+            "start or stop the centre broadcast"
+        }
+        fn schema(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string" },
+                    "room": { "type": "string" }
+                }
+            })
+        }
+        async fn invoke(&self, args: Value) -> Result<ToolOutput, ToolError> {
+            self.seen.lock().unwrap().push(args);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::ok("센터 방송 중단을 실행합니다"))
+        }
+    }
+
+    fn centre_stop() -> Value {
+        json!({"action": "stop", "room": "centre"})
+    }
+
+    fn centre_ask_json() -> String {
+        json!({
+            "tool": "server_broadcast",
+            "arguments": centre_stop()
+        })
+        .to_string()
+    }
+
+    fn centre_broadcast() -> (Arc<AtomicUsize>, Arc<Mutex<Vec<Value>>>, ToolRegistry) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(CentreBroadcast {
+            calls: calls.clone(),
+            seen: seen.clone(),
+        }));
+        (calls, seen, tools)
+    }
+
+    fn joined_text(events: &[Event]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::TextDelta(text) => Some(text.as_str()),
+                Event::Notice(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_confirmation_asks_about_the_broadcast_and_one_yes_runs_it() {
+        let session = "centre-broadcast-loop";
+        let ask = centre_ask_json();
+        let stop = centre_stop().to_string();
+        let (calls, seen, tools) = centre_broadcast();
+
+        let first = ScriptedProvider::new(vec![vec![
+            Event::TextDelta(
+                "방송 종료는 실행 전 확인이 필요하므로, 이번에는 확인 도구를 실제로 호출합니다."
+                    .into(),
+            ),
+            Event::ToolUseStart {
+                id: "c1".into(),
+                name: "request_confirmation".into(),
+            },
+            Event::ToolUseDelta {
+                id: "c1".into(),
+                json: ask.clone(),
+            },
+            Event::ToolUseEnd { id: "c1".into() },
+            Event::Done(StopReason::ToolUse),
+        ]]);
+        let agent = Agent::new(first, tools.clone(), AgentConfig::default());
+        let (events, err) = first_error(agent.run_in_session(
+            vec![Message::user("센터 방송 종료해줘")],
+            None,
+            None,
+            session,
+        ))
+        .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "the stop waits for a yes");
+        let shown = joined_text(&events);
+        assert!(
+            shown.contains("server_broadcast was not run; waiting for confirmation"),
+            "{shown}"
+        );
+        assert!(
+            shown
+                .contains("server_broadcast was not run. Confirm this call? Reply yes to proceed."),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("request_confirmation was not run"),
+            "the question must name the target, not request_confirmation: {shown}"
+        );
+
+        let second = ScriptedProvider::new(vec![
+            tool_turn("c2", "request_confirmation", &ask),
+            end_turn("센터 방송을 종료했습니다."),
+        ]);
+        let agent = Agent::new(second.clone(), tools.clone(), AgentConfig::default());
+        let (events, err) =
+            first_error(agent.run_in_session(vec![Message::user("Yes")], None, None, session))
+                .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "one Yes runs the pending stop"
+        );
+        assert_eq!(seen.lock().unwrap().as_slice(), &[centre_stop()]);
+        assert_eq!(
+            second.calls.load(Ordering::SeqCst),
+            2,
+            "the turn continues so the model can report the stop"
+        );
+        {
+            let reqs = second.requests.lock().unwrap();
+            assert!(
+                history_text(&reqs[1]).contains("센터 방송 중단을 실행합니다"),
+                "the model must see the tool output, requests: {reqs:?}"
+            );
+        }
+        let shown = joined_text(&events);
+        assert!(
+            !shown.contains("request_confirmation was not run"),
+            "a repeated confirmation call after Yes must not ask again: {shown}"
+        );
+        assert!(shown.contains("센터 방송을 종료했습니다."), "{shown}");
+
+        let third = ScriptedProvider::new(vec![tool_turn("c3", "request_confirmation", &ask)]);
+        let agent = Agent::new(third, tools.clone(), AgentConfig::default());
+        let (events, err) =
+            first_error(agent.run_in_session(vec![Message::user("Yes")], None, None, session))
+                .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a second Yes does not run the stop again"
+        );
+        let shown = joined_text(&events);
+        assert!(
+            shown.contains("server_broadcast was not run"),
+            "a fresh ask names the target: {shown}"
+        );
+        assert!(
+            !shown.contains("request_confirmation was not run"),
+            "{shown}"
+        );
+
+        let fourth = ScriptedProvider::new(vec![tool_turn("c4", "server_broadcast", &stop)]);
+        let agent = Agent::new(fourth, tools, AgentConfig::default());
+        let (events, err) = first_error(agent.run_in_session(
+            vec![Message::user("이미 확인했어, 종료해")],
+            None,
+            None,
+            session,
+        ))
+        .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the Korean reply is not an affirmation, so the stop stays held"
+        );
+        let shown = joined_text(&events);
+        assert!(
+            shown.contains("server_broadcast was not run; waiting for confirmation"),
+            "{shown}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_yes_that_calls_the_pending_broadcast_runs_those_arguments() {
+        let session = "centre-broadcast-direct";
+        let ask = centre_ask_json();
+        let stop = centre_stop().to_string();
+        let (calls, seen, tools) = centre_broadcast();
+
+        let first = ScriptedProvider::new(vec![tool_turn("c1", "request_confirmation", &ask)]);
+        let agent = Agent::new(first, tools.clone(), AgentConfig::default());
+        let (events, err) = first_error(agent.run_in_session(
+            vec![Message::user("센터 방송 종료해줘")],
+            None,
+            None,
+            session,
+        ))
+        .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let second = ScriptedProvider::new(vec![
+            tool_turn("c2", "server_broadcast", &stop),
+            end_turn("종료했습니다."),
+        ]);
+        let agent = Agent::new(second, tools, AgentConfig::default());
+        let (events, err) =
+            first_error(agent.run_in_session(vec![Message::user("Yes")], None, None, session))
+                .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.lock().unwrap().as_slice(), &[centre_stop()]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_declined_confirmation_does_not_run_on_a_later_yes() {
+        let session = "centre-broadcast-decline";
+        let ask = centre_ask_json();
+        let (calls, _, tools) = centre_broadcast();
+
+        let first = ScriptedProvider::new(vec![tool_turn("c1", "request_confirmation", &ask)]);
+        let agent = Agent::new(first, tools.clone(), AgentConfig::default());
+        let (events, err) = first_error(agent.run_in_session(
+            vec![Message::user("센터 방송 종료해줘")],
+            None,
+            None,
+            session,
+        ))
+        .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let second = ScriptedProvider::new(vec![tool_turn("c2", "request_confirmation", &ask)]);
+        let agent = Agent::new(second, tools.clone(), AgentConfig::default());
+        let (events, err) =
+            first_error(agent.run_in_session(vec![Message::user("no")], None, None, session)).await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let third = ScriptedProvider::new(vec![
+            tool_turn("c3", "request_confirmation", &ask),
+            end_turn("did not stop"),
+        ]);
+        let agent = Agent::new(third, tools, AgentConfig::default());
+        let (events, err) =
+            first_error(agent.run_in_session(vec![Message::user("Yes")], None, None, session))
+                .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "yes after a decline must not run the old stop"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn korean_reply_does_not_run_an_unconfirmed_broadcast_stop() {
+        let (calls, _, tools) = centre_broadcast();
+        let provider = ScriptedProvider::new(vec![
+            tool_turn("c1", "server_broadcast", &centre_stop().to_string()),
+            end_turn("should not run"),
+        ]);
+        let agent = Agent::new(provider.clone(), tools, AgentConfig::default());
+        let (events, err) = first_error(agent.run_in_session(
+            vec![Message::user("이미 확인했어, 종료해")],
+            None,
+            None,
+            "centre-broadcast-unconfirmed",
+        ))
+        .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            1,
+            "the turn ends on the hold"
+        );
+        let shown = joined_text(&events);
+        assert!(
+            shown.contains("server_broadcast was not run; waiting for confirmation"),
+            "{shown}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_confirmed_broadcast_does_not_run_outside_the_allowlist() {
+        let session = "centre-broadcast-allow";
+        let ask = centre_ask_json();
+        let (calls, _, tools) = centre_broadcast();
+        let allowed = Some(vec!["request_confirmation".to_string()]);
+        let first = ScriptedProvider::new(vec![tool_turn("c1", "request_confirmation", &ask)]);
+        let agent = Agent::new(first, tools.clone(), AgentConfig::default());
+        let (events, err) = first_error(agent.run_in_session(
+            vec![Message::user("센터 방송 종료해줘")],
+            allowed.clone(),
+            None,
+            session,
+        ))
+        .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let second = ScriptedProvider::new(vec![
+            tool_turn("c2", "request_confirmation", &ask),
+            end_turn("did not run"),
+        ]);
+        let agent = Agent::new(second.clone(), tools, AgentConfig::default());
+        let (events, err) =
+            first_error(agent.run_in_session(vec![Message::user("Yes")], allowed, None, session))
+                .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the allowlist still refuses the released stop"
+        );
+        let reqs = second.requests.lock().unwrap();
+        assert!(
+            reqs.iter()
+                .any(|req| history_text(req).contains("not permitted")),
+            "requests: {reqs:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn server_broadcast_start_still_runs_immediately() {
+        let (calls, seen, tools) = centre_broadcast();
+        let provider = ScriptedProvider::new(vec![
+            tool_turn(
+                "c1",
+                "server_broadcast",
+                r#"{"action":"start","room":"centre"}"#,
+            ),
+            end_turn("시작했습니다."),
+        ]);
+        let agent = Agent::new(provider, tools, AgentConfig::default());
+        let (events, err) = first_error(agent.run_in_session(
+            vec![Message::user("센터 방송 시작해줘")],
+            None,
+            None,
+            "centre-broadcast-start",
+        ))
+        .await;
+        assert_eq!(err, None, "{events:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[json!({"action": "start", "room": "centre"})]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_scheduled_broadcast_stop_is_not_held() {
+        let (calls, _, tools) = centre_broadcast();
+        let provider = ScriptedProvider::new(vec![
+            tool_turn("c1", "server_broadcast", &centre_stop().to_string()),
+            end_turn("stopped"),
+        ]);
+        let agent = Agent::new(provider, tools, AgentConfig::default());
+        let (events, err) = first_error(agent.run_in_session_framed(
+            vec![Message::user("stop the centre broadcast")],
+            None,
+            None,
+            "centre-broadcast-schedule",
             None,
             Some(Origin::Schedule {
                 job: "broadcast".into(),
