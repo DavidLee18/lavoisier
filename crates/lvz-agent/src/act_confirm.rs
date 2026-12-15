@@ -7,8 +7,9 @@
 //! destructive call runs only on a later turn, after the user agrees, and only for the same
 //! arguments.
 //!
-//! `obs_streaming` stop is gated here so the tool crate does not have to change.
-//! Any other tool opts in with [`Tool::requires_confirmation`](lvz_protocol::Tool::requires_confirmation).
+//! `obs_streaming` stop and `server_broadcast` stop are gated here so the tool crate does not
+//! have to change. Any other tool opts in with
+//! [`Tool::requires_confirmation`](lvz_protocol::Tool::requires_confirmation).
 //! Schedule, job, and already-confirmed origins are not gated.
 
 use std::collections::HashMap;
@@ -27,10 +28,31 @@ pub const REQUEST_TOOL: &str = "request_confirmation";
 /// Appended to the system prompt when a gated tool is advertised.
 pub const SYSTEM_SUFFIX: &str =
     "\n\nDestructive actions (a tool marked as requiring confirmation, \
-including `obs_streaming` stop) do not run in the turn that asks. The first round forces a tool \
-call. To ask, call `request_confirmation` with `tool` and `arguments`, write the question, and \
-stop. Do not call the destructive tool in that same turn. It runs only on a later turn, after the \
-user agrees, and only for those exact arguments.";
+including `obs_streaming` stop and `server_broadcast` stop) do not run in the turn that asks. \
+The first round forces a tool call. To ask, call `request_confirmation` with `tool` and \
+`arguments`, write the question about that tool, and stop. Do not call the destructive tool in \
+that same turn. It runs only on a later turn, after the user agrees, and only for those exact \
+arguments. After the user agrees, call that tool. Do not call `request_confirmation` again.";
+
+/// A model call that must not be invoked under the name the model used.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hold {
+    /// Tool result shown to the model.
+    pub message: String,
+    /// Tool the room is asked to confirm. Absent when the call did not name a target.
+    pub ask_about: Option<String>,
+    /// Confirmed target to invoke instead of the model's call.
+    pub run: Option<ReleasedCall>,
+}
+
+/// A destructive call the user has already confirmed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReleasedCall {
+    /// Tool name.
+    pub tool: String,
+    /// Arguments, the same object the confirmation recorded.
+    pub args: Value,
+}
 
 /// One id per agent turn. A call stored under this id is not a prior confirmation.
 static NEXT_TURN: AtomicU64 = AtomicU64::new(1);
@@ -109,11 +131,12 @@ pub fn advertised_needs_gate(
         if allowed.is_some_and(|set| !set.contains(name)) {
             return false;
         }
-        tools.requires_confirmation(name) || name == "obs_streaming"
+        tools.requires_confirmation(name) || matches!(name, "obs_streaming" | "server_broadcast")
     })
 }
 
-/// `Some(message)` means do not invoke. `None` means invoke.
+/// `Some` means do not invoke the model's call. [`Hold::run`] is the confirmed target to
+/// invoke instead. `None` means invoke the model's call.
 pub fn hold_or_record(
     session: &str,
     turn_id: u64,
@@ -122,22 +145,22 @@ pub fn hold_or_record(
     args: &Value,
     assistant_text: &str,
     marked: bool,
-) -> Option<String> {
+) -> Option<Hold> {
     if name == REQUEST_TOOL {
-        if let Some((tool, tool_args)) = requested_call(args) {
-            store(session, turn_id, &tool, &tool_args);
-        }
-        return Some(
-            "confirmation recorded; the tool was not run. Ask the user and end this turn."
-                .to_string(),
-        );
+        return Some(hold_confirmation(
+            session,
+            turn_id,
+            user_text,
+            args,
+            assistant_text,
+        ));
     }
     if !needs_confirmation(marked, name, args) || exempt_origin() {
         return None;
     }
     if declines(user_text) {
         clear(session, name);
-        return Some(format!("{name} was not run. The user declined."));
+        return Some(ask(format!("{name} was not run. The user declined."), name));
     }
     if !asks(assistant_text) {
         if let Some(pending) = lookup(session, name) {
@@ -151,10 +174,64 @@ pub fn hold_or_record(
         }
     }
     store(session, turn_id, name, args);
-    Some(format!(
-        "not executed: `{name}` needs confirmation in a later message. Ask the user and stop. \
+    Some(ask(
+        format!(
+            "not executed: `{name}` needs confirmation in a later message. Ask the user and stop. \
 Do not call it again this turn."
+        ),
+        name,
     ))
+}
+
+fn hold_confirmation(
+    session: &str,
+    turn_id: u64,
+    user_text: &str,
+    args: &Value,
+    assistant_text: &str,
+) -> Hold {
+    let Some((tool, tool_args)) = requested_call(args) else {
+        return Hold {
+            message: "confirmation was not recorded: pass tool and arguments. Nothing was run."
+                .to_string(),
+            ask_about: None,
+            run: None,
+        };
+    };
+    if !asks(assistant_text) {
+        if let Some(pending) = lookup(session, &tool) {
+            if pending.turn_id != turn_id
+                && pending.args_hash == args_hash(&tool_args)
+                && affirms(user_text)
+            {
+                clear(session, &tool);
+                return Hold {
+                    message: format!("user confirmed `{tool}`; running it"),
+                    ask_about: None,
+                    run: Some(ReleasedCall {
+                        tool,
+                        args: tool_args,
+                    }),
+                };
+            }
+        }
+    }
+    store(session, turn_id, &tool, &tool_args);
+    ask(
+        format!(
+            "confirmation recorded for `{tool}`; it was not run. Ask the user to confirm `{tool}` \
+and end this turn."
+        ),
+        &tool,
+    )
+}
+
+fn ask(message: String, subject: &str) -> Hold {
+    Hold {
+        message,
+        ask_about: Some(subject.to_string()),
+        run: None,
+    }
 }
 
 /// Question to show when the model called the tool without asking.
@@ -181,7 +258,7 @@ fn needs_confirmation(marked: bool, name: &str, args: &Value) -> bool {
     if marked {
         return true;
     }
-    name == "obs_streaming" && !explicit_safe_action(args)
+    matches!(name, "obs_streaming" | "server_broadcast") && !explicit_safe_action(args)
 }
 
 fn explicit_safe_action(args: &Value) -> bool {
@@ -278,7 +355,7 @@ fn declines(text: &str) -> bool {
 
 fn requested_call(args: &Value) -> Option<(String, Value)> {
     let tool = args.get("tool").and_then(Value::as_str)?;
-    if tool.is_empty() {
+    if tool.is_empty() || tool == REQUEST_TOOL {
         return None;
     }
     let tool_args = match args.get("arguments") {
@@ -384,13 +461,32 @@ mod tests {
     fn a_yes_affirms_and_the_original_command_does_not() {
         assert!(affirms("네"));
         assert!(affirms("yes"));
+        assert!(affirms("Yes"));
         assert!(affirms("종료해줘"));
         assert!(!affirms("신길동 방송 종료해줘"));
         assert!(!affirms("어제 했어"));
+        // "이미 확인했어, 종료해" names 확인 and 종료해, but it is not a yes-word
+        // and it does not open with one, so a pending stop stays held.
+        assert!(!affirms("이미 확인했어, 종료해"));
         assert!(declines("아니요"));
         assert!(declines("no"));
         assert!(!declines("now"));
         assert!(!affirms("아니요"));
+    }
+
+    #[test]
+    fn server_broadcast_stop_is_gated_and_start_is_not() {
+        assert!(needs_confirmation(
+            false,
+            "server_broadcast",
+            &json!({"action": "stop"})
+        ));
+        assert!(needs_confirmation(false, "server_broadcast", &json!({})));
+        assert!(!needs_confirmation(
+            false,
+            "server_broadcast",
+            &json!({"action": "start"})
+        ));
     }
 
     #[test]
@@ -405,5 +501,57 @@ mod tests {
             args_hash(&json!({"action": "stop", "room": "singil"})),
             args_hash(&json!({"room": "singil", "action": "stop"}))
         );
+        assert_eq!(args_hash(&json!({"action": "stop"})).len(), 96);
+    }
+
+    #[test]
+    fn a_repeated_confirmation_after_yes_releases_the_same_stop() {
+        let session = "unit-centre-loop";
+        let ask = json!({
+            "tool": "server_broadcast",
+            "arguments": {"action": "stop", "room": "centre"}
+        });
+        let stop = json!({"action": "stop", "room": "centre"});
+        let first = begin_turn();
+        let hold = hold_or_record(
+            session,
+            first,
+            "센터 방송 종료해줘",
+            REQUEST_TOOL,
+            &ask,
+            "방송 종료는 실행 전 확인이 필요하므로",
+            false,
+        )
+        .expect("the first ask is held");
+        assert_eq!(hold.ask_about.as_deref(), Some("server_broadcast"));
+        assert!(hold.run.is_none());
+        assert!(!hold.message.contains("request_confirmation"));
+
+        let second = begin_turn();
+        let hold = hold_or_record(session, second, "Yes", REQUEST_TOOL, &ask, "", false)
+            .expect("yes releases");
+        let run = hold.run.expect("the pending stop");
+        assert_eq!(run.tool, "server_broadcast");
+        assert_eq!(run.args, stop);
+
+        let third = begin_turn();
+        let hold = hold_or_record(session, third, "Yes", REQUEST_TOOL, &ask, "", false)
+            .expect("a second yes asks again");
+        assert!(hold.run.is_none());
+        assert_eq!(hold.ask_about.as_deref(), Some("server_broadcast"));
+
+        let fourth = begin_turn();
+        let hold = hold_or_record(
+            session,
+            fourth,
+            "이미 확인했어, 종료해",
+            "server_broadcast",
+            &stop,
+            "",
+            false,
+        )
+        .expect("the Korean reply does not release");
+        assert!(hold.run.is_none());
+        assert_eq!(hold.ask_about.as_deref(), Some("server_broadcast"));
     }
 }

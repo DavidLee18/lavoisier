@@ -26,8 +26,8 @@ pub trait Tool: Send + Sync {
     /// When true, the agent must not run this tool in the turn that asks.
     ///
     /// The call is stored and runs only on a later turn, after the user agrees to those exact
-    /// arguments. The default is false, so existing tools are unchanged. `obs_streaming` stop is
-    /// gated by name in the agent even when this stays false.
+    /// arguments. The default is false, so existing tools are unchanged. `obs_streaming` stop
+    /// and `server_broadcast` stop are gated by name in the agent even when this stays false.
     fn requires_confirmation(&self) -> bool {
         false
     }

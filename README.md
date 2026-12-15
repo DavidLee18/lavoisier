@@ -413,11 +413,11 @@ still incomplete after the retries surfaces `response incomplete: The reply was 
 before a tool call. Please try again.` The leading `response incomplete` is the marker the
 Matrix notice classifier matches. The budget and token counts stay in the log.
 
-The first round still sends `tool_choice=required`. A destructive call (`obs_streaming` stop, or
-any tool whose `requires_confirmation` is true) is not executed in the turn that asks. The model
-can call the built-in `request_confirmation` tool to satisfy the required choice without acting;
-the action runs on a later turn only after the user affirms that exact call. Scheduled and
-already-confirmed origins are exempt.
+The first round still sends `tool_choice=required`. A destructive call (`obs_streaming` stop,
+`server_broadcast` stop, or any tool whose `requires_confirmation` is true) is not executed in
+the turn that asks. The model can call the built-in `request_confirmation` tool to record the
+target without acting; the room is asked about that target. The action runs on a later turn
+only after the user affirms that exact call. Scheduled and already-confirmed origins are exempt.
 
 Gateway: `--api-key <KEY>` (repeatable) · `--rate-limit <N per 60s>`.
 
