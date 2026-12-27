@@ -3,6 +3,15 @@
 Notable changes to Lavoisier. Older release notes are in the git history and in
 [`PUBLISHING.md`](PUBLISHING.md).
 
+## Unreleased
+
+Not tagged or published from this change. Crate versions are unchanged.
+
+### Silent scheduled tool jobs
+
+- A `--schedule-file` tool job may set `"silent": true` (default `false`). The tool still runs, retries still apply, and every fire is logged. The Matrix gateway does not post the waiting line, success, retry, or failure. `POST /v1/jobs/{id}` sets `silent` on the report so an external clock can skip Matrix as well.
+- `"silent": true` with `prompt` or `summarize` is rejected at load: those paths invoke a model. `room` stays optional and may be omitted or present; it is not used for posting when the job is silent.
+
 ## [0.19.5] - 2026-12-15
 
 Versions: `lavoisier` 0.19.4 → 0.19.5, `lvz-agent` 0.2.1 → 0.3.0, `lvz-memory` 0.4.0 → 0.5.0. `lvz-protocol` stays 0.2.1 (comment only). Other crates stay at their published versions. Not tagged or published from this change.

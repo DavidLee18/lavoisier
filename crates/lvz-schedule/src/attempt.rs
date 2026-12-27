@@ -52,6 +52,8 @@ pub struct AttemptReport {
     pub gave_up: bool,
     /// Admitted images from a terminal tool result.
     pub images: Vec<ToolImage>,
+    /// Copied from the job. HTTP callers that post to Matrix must skip delivery when true.
+    pub silent: bool,
 }
 
 impl ScheduleRegistry {
@@ -132,8 +134,8 @@ impl ScheduleRegistry {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .remove(&job.id);
-        log_verbose(&job, &outcome, &report, started.elapsed());
         let retry_in = (!report.ok && attempt <= job.retry_max).then_some(job.retry_wait);
+        log_verbose(&job, &outcome, &report, started.elapsed(), retry_in);
         Some(AttemptReport {
             job_id: job.id.clone(),
             ok: report.ok,
@@ -142,6 +144,7 @@ impl ScheduleRegistry {
             retry_in,
             gave_up: !report.ok && retry_in.is_none() && job.retry_max > 0,
             images: report.images,
+            silent: job.silent,
         })
     }
 
@@ -159,7 +162,17 @@ impl ScheduleRegistry {
             let now = now_unix();
             let p = match prior.take() {
                 None => {
-                    on_waiting(FireReport::waiting(job, &acc).body);
+                    // Silent jobs log the wait; they must not emit a room-facing waiting line.
+                    if job.silent {
+                        tracing::info!(
+                            job = %job.id,
+                            verdict = "waiting",
+                            silent = true,
+                            "silent job accepted, waiting (no Matrix post)"
+                        );
+                    } else {
+                        on_waiting(FireReport::waiting(job, &acc).body);
+                    }
                     let budget = acc.estimated_seconds.unwrap_or(self.pending_timeout);
                     PendingWork {
                         handle: acc.handle.clone(),
@@ -277,6 +290,7 @@ mod tests {
             summarize: None,
             retry_max,
             retry_wait: 60,
+            silent: false,
         };
         let polls = Arc::new(AtomicUsize::new(0));
         let mut tools = ToolRegistry::new();
@@ -401,6 +415,7 @@ mod tests {
             summarize: None,
             retry_max: 0,
             retry_wait: 1,
+            silent: false,
         };
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut tools = ToolRegistry::new();
@@ -441,6 +456,7 @@ mod tests {
             summarize: Some("say it".into()),
             retry_max: 1,
             retry_wait: 60,
+            silent: false,
         };
         let mut tools = ToolRegistry::new();
         tools.register(Arc::new(Wake("ok")));

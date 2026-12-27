@@ -4,9 +4,10 @@
 //! The caller owns the clock, the lease and the retry chain; this route owns nothing durable.
 //! Request `{"scheduled_minute", "idempotency_key", "attempt"}`; the answer is an SSE stream:
 //! at most one `event: waiting` (`{"job","body"}`), then exactly one terminal `event: report`
-//! (`{"job","ok","body","attempt","retry_in_s","gave_up","images","replayed"}`, and `image`
-//! when the attempt carried a JPEG) or `event: error` (`{"error"}`), with a keep-alive
-//! comment every 15 s.
+//! (`{"job","ok","body","attempt","retry_in_s","gave_up","images","replayed"}`, plus `silent: true`
+//! when the job is logs-only, and `image` when the attempt carried a JPEG) or `event: error`
+//! (`{"error"}`), with a keep-alive comment every 15 s. When `silent` is true the caller must
+//! not post the body to Matrix.
 //!
 //! Idempotency is in memory (lost on restart, which the caller's fenced receipt covers): a key
 //! that is still running answers 409, a finished key replays its terminal event with
@@ -87,6 +88,16 @@ pub struct JobReport {
     /// `m.image`. Absent when the attempt had no JPEG. `images` stays the count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<ReportImage>,
+    /// When true, the attempt ran and was logged, but the caller must not post the
+    /// body (or any waiting line) to Matrix. Defaults to false so a stored report
+    /// that lacks the field still deserializes. Omitted from JSON when false so
+    /// existing callers that match the previous report shape keep working.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub silent: bool,
+}
+
+fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 /// One JPEG a job attempt wants posted as Matrix `m.image`.
@@ -672,6 +683,7 @@ mod report_image_tests {
             gave_up: false,
             images: usize::from(image.is_some()),
             image,
+            silent: false,
         }
     }
 
@@ -689,6 +701,7 @@ mod report_image_tests {
         });
         let parsed: JobReport = serde_json::from_value(old).unwrap();
         assert_eq!(parsed, report(None));
+        assert!(!parsed.silent);
     }
 
     #[test]
