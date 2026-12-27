@@ -69,6 +69,7 @@ impl JobRunner for Runner {
             gave_up: false,
             images: 0,
             image: None,
+            silent: false,
         })
     }
 }

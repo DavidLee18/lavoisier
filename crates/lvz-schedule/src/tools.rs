@@ -286,6 +286,7 @@ mod tests {
                 summarize: None,
                 retry_max: 2,
                 retry_wait: 60,
+                silent: false,
             },
             ScheduleJob {
                 id: "build".into(),
@@ -299,6 +300,7 @@ mod tests {
                 summarize: None,
                 retry_max: 0,
                 retry_wait: 0,
+                silent: false,
             },
         ]))
     }

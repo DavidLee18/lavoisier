@@ -126,7 +126,9 @@ call** — which runs *unconditionally*, with no model round-trip and so no toke
   {"id":"disk","schedule":"0 9 * * *","room":"!ops:example.org",
    "tool":"shell","args":{"command":"df -h"},"retry_max":2,"retry_wait":60},
   // Model-driven: fires an agent turn, which may chain tools.
-  {"id":"build","schedule":"*/15 * * * *","prompt":"check the build and summarise failures"}
+  {"id":"build","schedule":"*/15 * * * *","prompt":"check the build and summarise failures"},
+  // Logs only: the tool still runs; nothing is posted to Matrix. `room` may be omitted.
+  {"id":"insomnia","schedule":"*/15 * * * *","tool":"server_wake","args":{},"silent":true}
 ]
 ```
 
@@ -305,7 +307,7 @@ api_keys = ["secret"]
 `--cron-file <path>` (JSON jobs: `[{"schedule","session"?,"prompt","retry_max"?,"retry_wait"?}]`) ·
 `--cron-retry-max <N>` / `--cron-retry-wait <SECS>` (retry a failed cron fire; per-job overridable) ·
 `--schedule-file <path>` (Matrix schedules: JSON jobs
-`[{"id","schedule","room"?,"session"?,"tool"+"args"|"prompt","retry_max"?,"retry_wait"?}]`;
+`[{"id","schedule","room"?,"session"?,"tool"+"args"|"prompt","summarize"?,"silent"?,"retry_max"?,"retry_wait"?}]`;
 requires `--serve-matrix`) · `--schedule-room <room>` (default report room) ·
 `--schedule-retry-max <N>` / `--schedule-retry-wait <SECS>` (per-job overridable) ·
 `--provider xai|anthropic|google|claude-cli` · `--model` · `--max-tokens` · `--system` ·

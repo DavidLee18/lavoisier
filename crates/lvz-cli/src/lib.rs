@@ -415,10 +415,11 @@ struct Cli {
     cron_retry_wait: Option<u64>,
 
     /// Run scheduled jobs **inside the Matrix gateway** from a JSON file: an array of
-    /// `{"id","schedule","room"?,"session"?,"tool"+"args"|"prompt","retry_max"?,"retry_wait"?}`
+    /// `{"id","schedule","room"?,"session"?,"tool"+"args"|"prompt","summarize"?,"silent"?,"retry_max"?,"retry_wait"?}`
     /// objects (UTC cron). A `tool` job invokes that tool directly — it runs unconditionally, with
-    /// no model round-trip; a `prompt` job fires an agent turn. Every fire is reported to the room,
-    /// and `schedule_list`/`schedule_status`/`schedule_run` let chat query and re-run jobs.
+    /// no model round-trip; a `prompt` job fires an agent turn. Every fire is reported to the room
+    /// unless the job sets `"silent": true` (tool jobs only: logs, no Matrix post, no model).
+    /// `schedule_list`/`schedule_status`/`schedule_run` let chat query and re-run jobs.
     /// Requires `--serve-matrix`. Also `[gateway] schedule_file`.
     #[arg(long = "schedule-file", value_name = "PATH")]
     schedule_file: Option<PathBuf>,

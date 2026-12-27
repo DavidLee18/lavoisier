@@ -40,6 +40,7 @@ fn job(id: &str, command: &str) -> ScheduleJob {
         summarize: None,
         retry_max: 0,
         retry_wait: 0,
+        silent: false,
     }
 }
 
@@ -83,5 +84,43 @@ async fn a_nonzero_exit_is_a_failure_and_schedules_a_retry() {
     let state = reg.state_of("failing").unwrap();
     assert!(state.retry_at.is_some());
     assert!(state.next_due.is_none());
+    assert_eq!(state.consecutive_failures, 1);
+}
+
+#[tokio::test]
+async fn silent_tool_job_runs_the_shell_and_is_not_for_a_room() {
+    let tools = ToolRegistry::with_builtins();
+    let agent: Arc<dyn AgentHandle> = Arc::new(NeverAgent);
+    let mut j = job("insomnia", "echo silent-hello");
+    j.silent = true;
+    let reg = ScheduleRegistry::new(vec![j]);
+
+    let report = reg.fire(0, &tools, &agent).await.expect("job exists");
+
+    assert!(report.ok, "expected success, got: {}", report.body);
+    assert!(report.body.contains("silent-hello"));
+    assert!(report.silent);
+    assert!(!report.posts_to_room());
+    assert_eq!(reg.state_of("insomnia").unwrap().last_ok, Some(true));
+}
+
+#[tokio::test]
+async fn silent_failing_tool_job_retries_and_is_not_for_a_room() {
+    let tools = ToolRegistry::with_builtins();
+    let agent: Arc<dyn AgentHandle> = Arc::new(NeverAgent);
+    let mut j = job("insomnia", "exit 3");
+    j.silent = true;
+    j.retry_max = 1;
+    j.retry_wait = 45;
+    let reg = ScheduleRegistry::new(vec![j]);
+
+    let report = reg.fire(0, &tools, &agent).await.expect("job exists");
+
+    assert!(!report.ok);
+    assert!(report.silent);
+    assert!(!report.posts_to_room());
+    assert!(report.body.contains("↻ retry 1/1 in 45s"));
+    let state = reg.state_of("insomnia").unwrap();
+    assert!(state.retry_at.is_some());
     assert_eq!(state.consecutive_failures, 1);
 }

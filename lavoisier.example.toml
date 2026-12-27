@@ -135,6 +135,10 @@
 # job's "session" to the report room id so a reply to the summary has the room's conversation context.
 #   [{"id":"wake","schedule":"25 10 * * 2,3,4","room":"!ops:hs","session":"!ops:hs",
 #     "tool":"server_wake","args":{},"summarize":"Say what happened in one plain sentence."}]
+# A tool job may set "silent":true (default false). The tool still runs and every fire is logged,
+# but nothing is posted to Matrix. `silent` cannot be combined with `prompt` or `summarize`.
+# `room` stays optional: omit it or keep it; a silent job does not post either way.
+#   [{"id":"insomnia","schedule":"*/15 * * * *","tool":"server_wake","args":{},"silent":true}]
 # schedule_file       = "./jobs.json"          # requires serve_matrix
 # schedule_room       = "!ops:example.org"     # default report room (falls back to matrix_home_room)
 # schedule_retry_max  = 2        # global default max retries (0 = no retry); a job overrides it

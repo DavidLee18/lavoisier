@@ -7,7 +7,8 @@
 //!
 //! The crate is deliberately **frontend-agnostic**: it owns timing, retry, and status, and hands
 //! back a [`FireReport`] describing what happened. The caller (today the Matrix gateway) decides
-//! where that report goes. Nothing here knows about Matrix.
+//! where that report goes. Nothing here knows about Matrix. A job with `silent: true` still
+//! fires and is logged; [`FireReport::posts_to_room`] is then false so the caller must not post.
 //!
 //! Three pieces:
 //! - [`ScheduleRegistry`] — the jobs, their live [`JobState`], and the wait/fire loop. Shared as an
@@ -119,6 +120,11 @@ pub struct ScheduleJob {
     pub retry_max: u32,
     /// Fixed seconds between retries; ignored when `retry_max == 0`.
     pub retry_wait: u64,
+    /// When true, the job still runs and is logged, but callers must not post the outcome
+    /// to a chat room. Only valid on a direct tool job: `prompt` and `summarize` both invoke
+    /// a model, so combining either with `silent` is a load error. `room` stays optional and
+    /// is ignored for posting when this is set.
+    pub silent: bool,
 }
 
 /// The JSON shape of one entry in a `--schedule-file`.
@@ -143,6 +149,10 @@ struct JobSpec {
     retry_max: Option<u32>,
     #[serde(default)]
     retry_wait: Option<u64>,
+    /// Logs-only fire: no room post, and no model. Defaults to false so existing files
+    /// keep posting. Rejected with `prompt` or `summarize`.
+    #[serde(default)]
+    silent: bool,
 }
 
 /// A failure building jobs from a schedule file.
@@ -168,6 +178,18 @@ pub enum ScheduleConfigError {
     /// Two jobs shared an id; ids must be unique so chat can name one.
     #[error("duplicate job id {0:?}")]
     DuplicateId(String),
+    /// `silent: true` was combined with `prompt`, which would invoke a model.
+    #[error("job {id:?}: `silent` cannot be combined with `prompt` (silent jobs must not invoke a model)")]
+    SilentPrompt {
+        /// The offending job's id.
+        id: String,
+    },
+    /// `silent: true` was combined with `summarize`, which would invoke a model.
+    #[error("job {id:?}: `silent` cannot be combined with `summarize` (silent jobs must not invoke a model)")]
+    SilentSummarize {
+        /// The offending job's id.
+        id: String,
+    },
 }
 
 impl ScheduleJob {
@@ -196,6 +218,17 @@ impl ScheduleJob {
                 (None, Some(text)) => Action::Prompt { text: text.clone() },
                 _ => return Err(ScheduleConfigError::Action { id: spec.id }),
             };
+            // Silent jobs are logs-only tool fires. A prompt turn or a summarize rewrite
+            // would invoke a model, so reject those combinations at load rather than
+            // discovering them on the first tick.
+            if spec.silent {
+                if matches!(action, Action::Prompt { .. }) {
+                    return Err(ScheduleConfigError::SilentPrompt { id: spec.id });
+                }
+                if spec.summarize.is_some() {
+                    return Err(ScheduleConfigError::SilentSummarize { id: spec.id });
+                }
+            }
             let schedule =
                 CronSchedule::parse(&spec.schedule).map_err(|e| ScheduleConfigError::Cron {
                     id: spec.id.clone(),
@@ -214,6 +247,7 @@ impl ScheduleJob {
                 summarize: spec.summarize.clone(),
                 retry_max: spec.retry_max.unwrap_or(retry_max),
                 retry_wait: spec.retry_wait.unwrap_or(retry_wait),
+                silent: spec.silent,
                 id: spec.id,
             });
         }
@@ -235,6 +269,12 @@ pub struct Outcome {
 }
 
 impl FireReport {
+    /// Whether a room-posting caller (the Matrix gateway) should deliver this report.
+    /// Silent jobs still produce a report for logs and HTTP callers; they must not post.
+    pub fn posts_to_room(&self) -> bool {
+        !self.silent
+    }
+
     /// The room line for the moment a job **accepts** work and the scheduler starts waiting.
     ///
     /// Posted once, on the first acceptance. Later polls that are still running return `None`
@@ -255,6 +295,7 @@ impl FireReport {
             ),
             attempt: 0,
             images: Vec::new(),
+            silent: job.silent,
         }
     }
 }
@@ -322,6 +363,8 @@ pub struct FireReport {
     /// Admitted images from a **terminal** tool result. Empty on the waiting line and on
     /// still-pending polls. Posted to the report room after `body`.
     pub images: Vec<lvz_protocol::ToolImage>,
+    /// Copied from the job. Callers that post to a room must skip delivery when this is true.
+    pub silent: bool,
 }
 
 /// One action's raw result, before it is summarised for a room.
@@ -524,7 +567,7 @@ impl ScheduleRegistry {
             }
             self.arm_pending(&job, acc);
             let report = FireReport::waiting(&job, acc);
-            log_verbose(&job, &outcome, &report, elapsed);
+            log_verbose(&job, &outcome, &report, elapsed, None);
             return first_accept.then_some(report);
         }
 
@@ -534,8 +577,18 @@ impl ScheduleRegistry {
             outcome.summary.as_deref(),
             outcome.images.clone(),
         );
-        log_verbose(&job, &outcome, &report, elapsed);
+        let retry_in = self.retry_in_after(&job, &report);
+        log_verbose(&job, &outcome, &report, elapsed, retry_in);
         Some(report)
+    }
+
+    /// Seconds until the next retry, if this terminal report scheduled one.
+    fn retry_in_after(&self, job: &ScheduleJob, report: &FireReport) -> Option<u64> {
+        if report.ok {
+            return None;
+        }
+        let state = self.state_of(&job.id)?;
+        state.retry_at.map(|_| job.retry_wait)
     }
 
     /// Take any in-flight pending work off the job, so this tick polls it instead of dispatching.
@@ -666,6 +719,7 @@ impl ScheduleRegistry {
             body: report_body(job, ok, &shown, attempt, retry_in, gave_up),
             attempt,
             images,
+            silent: job.silent,
         }
     }
 }
@@ -766,7 +820,14 @@ async fn finish(
     usage: Option<lvz_protocol::Usage>,
     images: Vec<lvz_protocol::ToolImage>,
 ) -> ActionOutcome {
-    let (summary, sum_usage) = match (&result, job.summarize.as_deref()) {
+    // Silent jobs never invoke a model. Load-time validation already rejects `summarize`
+    // on a silent job; this is the defence if a caller constructed the job by hand.
+    let summarise_with = if job.silent {
+        None
+    } else {
+        job.summarize.as_deref()
+    };
+    let (summary, sum_usage) = match (&result, summarise_with) {
         (Ok(raw), Some(instruction)) => {
             summarise(job, agent, instruction, &format!("SUCCESS\n{raw}")).await
         }
@@ -837,7 +898,7 @@ async fn run_action(
             // countdown stay structural in `report_body`, outside the prose slot — so a paraphrase can
             // never hide or soften a genuinely refused ATX power call.
             // An acceptance is not an outcome: skip the summary turn until the poll is terminal.
-            let (summary, usage) = if accepted.is_some() {
+            let (summary, usage) = if accepted.is_some() || job.silent {
                 (None, None)
             } else {
                 match (&result, job.summarize.as_deref()) {
@@ -860,6 +921,20 @@ async fn run_action(
             }
         }
         Action::Prompt { text } => {
+            // Load-time validation rejects `silent` + `prompt`. If a caller still built
+            // that combination, refuse rather than submit a model turn.
+            if job.silent {
+                return ActionOutcome {
+                    result: Err(
+                        "silent jobs cannot fire a prompt (that would invoke a model)".into(),
+                    ),
+                    usage: None,
+                    summary: None,
+                    tools_used: Vec::new(),
+                    accepted: None,
+                    images: Vec::new(),
+                };
+            }
             let turn =
                 TurnRequest::new(job.session.clone(), text.clone()).with_origin(Origin::Schedule {
                     job: job.id.clone(),
@@ -974,6 +1049,7 @@ fn log_verbose(
     outcome: &ActionOutcome,
     report: &FireReport,
     elapsed: std::time::Duration,
+    retry_in: Option<u64>,
 ) {
     let ms = elapsed.as_millis();
     let tools_note = if outcome.tools_used.is_empty() {
@@ -996,8 +1072,18 @@ fn log_verbose(
         tracing::info!(
             job = %job.id,
             duration_ms = ms,
+            silent = job.silent,
             "job accepted, waiting{tools_note}"
         );
+        if job.silent {
+            tracing::info!(
+                job = %job.id,
+                attempt = report.attempt,
+                verdict = "waiting",
+                silent = true,
+                "silent job accepted, waiting (no Matrix post)"
+            );
+        }
         return;
     }
     match &outcome.result {
@@ -1011,8 +1097,19 @@ fn log_verbose(
                 images = outcome.images.len(),
                 output = %output,
                 summary = outcome.summary.as_deref().unwrap_or("-"),
+                silent = job.silent,
                 "job fired ok{tools_note}{usage_note}",
             );
+            if job.silent {
+                tracing::info!(
+                    job = %job.id,
+                    attempt = report.attempt,
+                    verdict = "ok",
+                    output = %output,
+                    silent = true,
+                    "silent job succeeded (no Matrix post)"
+                );
+            }
         }
         Err(error) => {
             tracing::error!(
@@ -1022,8 +1119,32 @@ fn log_verbose(
                 duration_ms = ms,
                 error = %error.trim(),
                 summary = outcome.summary.as_deref().unwrap_or("-"),
+                silent = job.silent,
+                retry_in_s = retry_in.unwrap_or(0),
                 "job FAILED{tools_note}{usage_note}",
             );
+            if job.silent {
+                match retry_in {
+                    Some(wait) => tracing::error!(
+                        job = %job.id,
+                        attempt = report.attempt,
+                        verdict = "failed",
+                        error = %error.trim(),
+                        retry_in_s = wait,
+                        retry = format!("{}/{}", report.attempt, job.retry_max),
+                        silent = true,
+                        "silent job failed; retry scheduled (no Matrix post)"
+                    ),
+                    None => tracing::error!(
+                        job = %job.id,
+                        attempt = report.attempt,
+                        verdict = "failed",
+                        error = %error.trim(),
+                        silent = true,
+                        "silent job failed (no Matrix post)"
+                    ),
+                }
+            }
         }
     }
 }
@@ -1112,6 +1233,7 @@ mod tests {
             summarize: None,
             retry_max: 0,
             retry_wait: 0,
+            silent: false,
         }
     }
 
@@ -1149,6 +1271,47 @@ mod tests {
                 text: "check the build".into()
             }
         );
+        // Omitting `silent` keeps the existing room-posting behaviour.
+        assert!(!jobs[0].silent);
+        assert!(!jobs[1].silent);
+    }
+
+    #[test]
+    fn silent_defaults_to_false_and_room_stays_optional() {
+        let omitted =
+            r#"[{"id":"insomnia","schedule":"*/15 * * * *","tool":"server_wake","args":{}}]"#;
+        let jobs = ScheduleJob::parse_file(omitted, 0, 0).unwrap();
+        assert!(!jobs[0].silent);
+        assert!(jobs[0].room.is_none());
+
+        let silent_no_room =
+            r#"[{"id":"insomnia","schedule":"*/15 * * * *","tool":"server_wake","silent":true}]"#;
+        let jobs = ScheduleJob::parse_file(silent_no_room, 0, 0).unwrap();
+        assert!(jobs[0].silent);
+        assert!(jobs[0].room.is_none());
+
+        let silent_with_room = r#"[{"id":"insomnia","schedule":"*/15 * * * *","room":"!ops:hs","tool":"server_wake","silent":true}]"#;
+        let jobs = ScheduleJob::parse_file(silent_with_room, 0, 0).unwrap();
+        assert!(jobs[0].silent);
+        assert_eq!(jobs[0].room.as_deref(), Some("!ops:hs"));
+    }
+
+    #[test]
+    fn silent_with_prompt_is_rejected_at_load() {
+        let json = r#"[{"id":"x","schedule":"* * * * *","prompt":"hi","silent":true}]"#;
+        let err = ScheduleJob::parse_file(json, 0, 0).unwrap_err();
+        assert!(matches!(err, ScheduleConfigError::SilentPrompt { .. }));
+        assert!(err.to_string().contains("silent"));
+        assert!(err.to_string().contains("prompt"));
+    }
+
+    #[test]
+    fn silent_with_summarize_is_rejected_at_load() {
+        let json = r#"[{"id":"x","schedule":"* * * * *","tool":"shell","summarize":"say it","silent":true}]"#;
+        let err = ScheduleJob::parse_file(json, 0, 0).unwrap_err();
+        assert!(matches!(err, ScheduleConfigError::SilentSummarize { .. }));
+        assert!(err.to_string().contains("silent"));
+        assert!(err.to_string().contains("summarize"));
     }
 
     #[test]
@@ -1414,8 +1577,125 @@ mod tests {
         // The tool ran with no model round-trip at all — that is the "unconditional" guarantee.
         assert!(report.ok);
         assert!(report.body.contains("hello from the schedule"));
+        assert!(!report.silent);
+        assert!(report.posts_to_room());
         assert_eq!(reg.state_of("e").unwrap().runs, 1);
         assert!(reg.fire(99, &tools, &agent).await.is_none());
+    }
+
+    /// Counts model submits so a silent fire can prove it never reached a provider.
+    struct CountingAgent {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl AgentHandle for CountingAgent {
+        async fn submit(
+            &self,
+            _turn: TurnRequest,
+        ) -> Result<
+            futures::stream::BoxStream<'static, Result<Event, lvz_protocol::AgentError>>,
+            lvz_protocol::AgentError,
+        > {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(lvz_protocol::AgentError::Provider(
+                "silent jobs must not call the model".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_tool_job_succeeds_without_a_room_post_or_model_call() {
+        use lvz_protocol::{Tool, ToolError, ToolOutput};
+
+        struct Echo;
+        #[async_trait::async_trait]
+        impl Tool for Echo {
+            fn name(&self) -> &str {
+                "echo"
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn invoke(&self, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
+                Ok(ToolOutput::ok(
+                    args["msg"].as_str().unwrap_or_default().to_string(),
+                ))
+            }
+        }
+
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(Echo));
+        let agent: Arc<dyn AgentHandle> = Arc::new(CountingAgent {
+            calls: calls.clone(),
+        });
+
+        let mut j = job(
+            "insomnia",
+            Action::Tool {
+                name: "echo".into(),
+                args: serde_json::json!({"msg": "awake"}),
+            },
+        );
+        j.silent = true;
+        let reg = ScheduleRegistry::new(vec![j]);
+        let report = reg.fire(0, &tools, &agent).await.unwrap();
+
+        assert!(report.ok);
+        assert!(report.silent);
+        assert!(!report.posts_to_room());
+        assert!(report.body.contains("awake"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(reg.state_of("insomnia").unwrap().last_ok, Some(true));
+    }
+
+    #[tokio::test]
+    async fn silent_tool_job_failure_retries_without_a_room_post_or_model_call() {
+        use lvz_protocol::{Tool, ToolError, ToolOutput};
+
+        struct Failing;
+        #[async_trait::async_trait]
+        impl Tool for Failing {
+            fn name(&self) -> &str {
+                "failing"
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn invoke(&self, _args: serde_json::Value) -> Result<ToolOutput, ToolError> {
+                Ok(ToolOutput::error("wake refused"))
+            }
+        }
+
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(Failing));
+        let agent: Arc<dyn AgentHandle> = Arc::new(CountingAgent {
+            calls: calls.clone(),
+        });
+
+        let mut j = job(
+            "insomnia",
+            Action::Tool {
+                name: "failing".into(),
+                args: serde_json::json!({}),
+            },
+        );
+        j.silent = true;
+        j.retry_max = 1;
+        j.retry_wait = 45;
+        let reg = ScheduleRegistry::new(vec![j]);
+        let report = reg.fire(0, &tools, &agent).await.unwrap();
+
+        assert!(!report.ok);
+        assert!(report.silent);
+        assert!(!report.posts_to_room());
+        assert!(report.body.contains("wake refused"));
+        assert!(report.body.contains("↻ retry 1/1 in 45s"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let state = reg.state_of("insomnia").unwrap();
+        assert_eq!(state.failures, 1);
+        assert!(state.retry_at.is_some());
     }
 
     #[tokio::test]
@@ -1689,6 +1969,7 @@ mod pending_tests {
             summarize: None,
             retry_max: 2,
             retry_wait: 60,
+            silent: false,
         }
     }
 

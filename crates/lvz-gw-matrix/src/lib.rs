@@ -1612,6 +1612,10 @@ impl MatrixGateway {
 
     /// Fire every due scheduled job and post its report.
     ///
+    /// A job with `silent: true` still runs and is logged; its [`lvz_schedule::FireReport`]
+    /// has `posts_to_room() == false`, so this loop skips the Matrix send on waiting,
+    /// success, retry, and failure.
+    ///
     /// Scheduled fires do not consult [`Self::tools_for`]. A tool job is dispatched through the
     /// shared registry, and a prompt job is submitted with no member identity, so the member tool
     /// map does not apply.
@@ -1637,6 +1641,18 @@ impl MatrixGateway {
             let Some(report) = schedule.fire(idx, &self.schedule_tools, agent).await else {
                 continue;
             };
+            // Silent jobs still fire and are logged in `lvz-schedule`; they never post,
+            // including the waiting line, retries, successes, and failures.
+            if !report.posts_to_room() {
+                info!(
+                    job = %report.job_id,
+                    ok = report.ok,
+                    attempt = report.attempt,
+                    silent = true,
+                    "schedule: silent job, not posting to Matrix"
+                );
+                continue;
+            }
             match self.report_room(report.room.as_deref()) {
                 Some(room) => {
                     match self
@@ -2128,8 +2144,13 @@ impl MatrixGateway {
                         job = %job.id,
                         expr = %job.expr,
                         action = %job.action.summary(),
-                        report_to = %self.report_room(job.room.as_deref())
-                            .unwrap_or_else(|| "(stderr — no report room)".to_string()),
+                        silent = job.silent,
+                        report_to = %if job.silent {
+                            "(silent — logs only, no Matrix post)".to_string()
+                        } else {
+                            self.report_room(job.room.as_deref())
+                                .unwrap_or_else(|| "(stderr — no report room)".to_string())
+                        },
                         "schedule: job registered"
                     ),
                     None => warn!(

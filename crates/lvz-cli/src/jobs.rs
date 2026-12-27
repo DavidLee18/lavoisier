@@ -95,6 +95,7 @@ impl JobRunner for ScheduleJobRunner {
             gave_up: r.gave_up,
             images: r.images.len(),
             image,
+            silent: r.silent,
         })
     }
 
@@ -480,6 +481,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!rep.ok, "an unknown tool is a failed attempt");
+        assert!(!rep.silent);
         assert_eq!(
             (rep.attempt, rep.retry_in_s, rep.gave_up),
             (1, Some(60), false)
@@ -490,5 +492,44 @@ mod tests {
             .unwrap();
         assert_eq!((last.retry_in_s, last.gave_up), (None, true));
         assert!(last.body.contains("⛔"));
+    }
+
+    #[tokio::test]
+    async fn silent_job_report_is_flagged_and_does_not_need_a_room() {
+        const SILENT: &str =
+            r#"[{"id":"insomnia","schedule":"25 10 * * 2","tool":"no_such_tool","silent":true}]"#;
+        let jobs = lvz_schedule::ScheduleJob::parse_file(SILENT, 2, 60).unwrap();
+        assert!(jobs[0].silent);
+        assert!(jobs[0].room.is_none());
+        let r = ScheduleJobRunner::new(
+            Arc::new(ScheduleRegistry::new(jobs)),
+            ToolRegistry::new(),
+            Arc::new(DeadAgent),
+            Duration::from_secs(5),
+        );
+        let slot = 1_794_306_300; // Tue 2026-11-10 10:25 UTC
+        let req = JobRequest {
+            scheduled_minute: slot,
+            idempotency_key: "silent".into(),
+            attempt: 1,
+        };
+        let waited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waited_flag = waited.clone();
+        let rep = r
+            .run(
+                "insomnia",
+                &req,
+                Box::new(move |_| {
+                    waited_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!rep.ok);
+        assert!(
+            rep.silent,
+            "HTTP callers must see silent so they skip Matrix"
+        );
+        assert!(!waited.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

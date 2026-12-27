@@ -74,7 +74,13 @@ ids go into `RecentIds`, so **replying to a report re-engages the bot** via the 
 cannot be silently treated as terminal): it names a `poll_with` tool and a `handle`, and the
 scheduler polls that to a terminal Ok/Err before reporting anything. `job fired ok` then means
 *completed*, not *dispatched* — the gap that let a `server_wake` report green for a wake that had
-already aborted. Polling rides the existing `due_at` timer (`pending` > `retry_at` > `next_due`)
+already aborted. A tool job may set **`silent: true`** (`JobSpec`/`ScheduleJob`, default `false`):
+the tool still runs deterministically and every fire, retry, success, and failure is logged via
+`tracing`, but the Matrix gateway does **not** post (waiting, success, retry, or failure), and
+`POST /v1/jobs/{id}` sets `JobReport.silent` so an external clock can skip the room as well.
+`silent` combined with `prompt` or `summarize` is a load-time `ScheduleConfigError` — those
+paths invoke a model. `room` stays optional: a silent job may omit it or keep it; the room is
+ignored for posting. Polling rides the existing `due_at` timer (`pending` > `retry_at` > `next_due`)
 rather than awaiting inline, which is load-bearing: schedule jobs share a task with the Matrix
 `/sync` loop, so blocking for the ~218 s a wake takes would make the bot deaf. In-flight work
 suppresses the cron slot exactly as a retry does, so a tick cannot double-dispatch; the deadline is
