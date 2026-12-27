@@ -53,6 +53,16 @@ help@crates.io.)
 Note: publishing is **public and effectively permanent** (a version can be yanked but not deleted).
 Bump only the crates whose source actually changed (and any crate that depends on a bumped crate, so its
 version requirement still resolves); leave the rest at their published version. Latest changed set
+(`v0.19.6`): **silent scheduled tool jobs** (#86). A tool job may set `"silent": true`; the tool
+still runs and is logged, and Matrix is not posted. `lvz-schedule` (0.5.1→**0.6.0** — public
+`ScheduleJob`, `FireReport`, and `AttemptReport` gain `silent`; `ScheduleConfigError` gains
+`SilentPrompt` and `SilentSummarize`), `lvz-gw-http` (0.3.0→**0.4.0** — public `JobReport` gains
+`silent`), `lvz-gw-cron` (0.5.1→**0.6.0** — re-exports `CronSchedule`, and `^0.5.1` does not
+resolve 0.6.0), `lvz-gw-matrix` (0.8.1→**0.9.0** — `with_schedule` takes `ScheduleRegistry`,
+and `^0.5.1` does not resolve 0.6.0) and `lavoisier` (0.19.5→**0.19.6**). Publish order:
+`lvz-gw-http` → `lvz-schedule` → `lvz-gw-cron` → `lvz-gw-matrix` → `lavoisier`. Other crates
+stay put. Do not tag or publish from the draft that introduces this note.
+Earlier changed set
 (`v0.19.5`): **request confirmation loop** (#82). `request_confirmation` records the named tool;
 one later affirmative runs those arguments, and a decline clears the pending row. `lvz-agent`
 (0.2.1→**0.3.0** — public `hold_or_record` returns `Option<Hold>`),

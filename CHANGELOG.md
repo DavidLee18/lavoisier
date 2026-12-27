@@ -3,14 +3,15 @@
 Notable changes to Lavoisier. Older release notes are in the git history and in
 [`PUBLISHING.md`](PUBLISHING.md).
 
-## Unreleased
+## [0.19.6] - 2026-12-27
 
-Not tagged or published from this change. Crate versions are unchanged.
+Versions: `lavoisier` 0.19.5 → 0.19.6, `lvz-schedule` 0.5.1 → 0.6.0, `lvz-gw-http` 0.3.0 → 0.4.0, `lvz-gw-cron` 0.5.1 → 0.6.0, `lvz-gw-matrix` 0.8.1 → 0.9.0. Other crates stay at their published versions. Not tagged or published from this change.
 
-### Silent scheduled tool jobs
+### Silent scheduled tool jobs (#86)
 
 - A `--schedule-file` tool job may set `"silent": true` (default `false`). The tool still runs, retries still apply, and every fire is logged. The Matrix gateway does not post the waiting line, success, retry, or failure. `POST /v1/jobs/{id}` sets `silent` on the report so an external clock can skip Matrix as well.
 - `"silent": true` with `prompt` or `summarize` is rejected at load: those paths invoke a model. `room` stays optional and may be omitted or present; it is not used for posting when the job is silent.
+- `lvz-schedule` takes a minor bump because public `ScheduleJob`, `FireReport`, and `AttemptReport` gain `silent`, and `ScheduleConfigError` gains `SilentPrompt` and `SilentSummarize`. `JobSpec` is private. `lvz-gw-http` takes a minor bump because public `JobReport` gains `silent`. `lvz-gw-cron` and `lvz-gw-matrix` take minor bumps because their `^0.5.1` requirement does not resolve `lvz-schedule` 0.6.0, and each exposes a type from that crate (`CronSchedule` / `ScheduleRegistry`). `lavoisier` is the binary that depends on all four; the workspace requirements move with them. Publish order: `lvz-gw-http`, `lvz-schedule`, `lvz-gw-cron`, `lvz-gw-matrix`, then `lavoisier`.
 
 ## [0.19.5] - 2026-12-15
 
