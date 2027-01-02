@@ -16,7 +16,7 @@ successful parse the L1 binary exits 1 and says so.
 
 brooks must be checked out at the pin in `BROOKS_PIN`
 (`e83f7d9b4c5c568f1aac4aa0bfbcde415654d0cb`) and built with its own
-`scripts/build.sh` (GHC 9.4.7, cabal, Rust 1.100.1).
+`scripts/build.sh` (GHC 9.4.7, cabal-install 3.10.3.0, Rust 1.100.1).
 
 ```sh
 BROOKS_ROOT=/path/to/brooks hs/scripts/build.sh
@@ -47,6 +47,12 @@ Sir's setup:
 3. On GitHub, open `DavidLee18/lavoisier` → Settings → Secrets and
    variables → Actions → New repository secret. Name:
    `BROOKS_ORIGIN_SSH_KEY`. Value: the private key file contents.
+
+The workflow installs GHC 9.4.7 and cabal-install 3.10.3.0 with
+`haskell-actions/setup` pinned to
+`9f3ac506801e8cf9661c4418b85eac599d33e426` (v2.13.1). ubuntu-24.04
+runners preinstall GHC 9.14.1 and cabal 3.18.2.0, and brooks-hs
+custom-setup requires Cabal `< 3.16`.
 
 The clone step runs in `debian:trixie` pinned by digest
 `sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c`

@@ -50,13 +50,29 @@ jobs:
             exit 1
           fi
 
-      - name: Install GHC and cabal
+      # ubuntu-24.04 runners preinstall GHC 9.14.1 and cabal 3.18.2.0 ahead of
+      # apt on PATH. brooks-hs custom-setup requires Cabal < 3.16, and the
+      # brooks compiler path is ghc-9.4.7. Pin the versions brooks CI uses.
+      - name: Install GHC runtime libraries
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ghc cabal-install
+          sudo apt-get install -y libgmp-dev libffi-dev libncurses-dev
+
+      - name: Install GHC and cabal
+        uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
+        with:
+          ghc-version: '9.4.7'
+          cabal-version: '3.10.3.0'
+          cabal-update: false
+
+      - name: Check GHC and cabal versions
+        run: |
+          set -euo pipefail
           ghc --version
           cabal --version
+          test "$(ghc --numeric-version)" = "9.4.7"
+          cabal --version | grep -q 'cabal-install version 3.10.3.0'
 
       - name: Rust toolchain
         run: rustup show
