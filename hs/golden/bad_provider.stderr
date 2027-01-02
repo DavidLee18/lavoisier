@@ -1,0 +1,4 @@
+error: invalid value 'bogus' for '--provider <PROVIDER>'
+  [possible values: xai, xai-responses, anthropic, google, claude-cli]
+
+For more information, try '--help'.

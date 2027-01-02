@@ -1,0 +1,139 @@
+name: hs
+
+# Haskell L1 port. Does not replace ci.yml. Third-party actions are pinned
+# to a full commit SHA, matching ci.yml. brooks is private on Origin:
+# an unauthenticated clone fails, so this job needs the repository secret
+# BROOKS_ORIGIN_SSH_KEY (private SSH key whose public half is registered
+# on an Origin account that can read davidlee18/brooks). No other secrets.
+#
+# The SSH clone runs in debian:trixie pinned by digest. ubuntu-24.04 ships
+# OpenSSH 9.6; mlkem768x25519-sha256 needs OpenSSH 9.9 or newer. Trixie
+# ships OpenSSH 10.0.
+#
+# Origin SSH host key, from
+# https://docs.grok.com/build/agents-window/origin/git.md
+# SHA256:EgIVKsf8fXGd7oj12nE0juHrGGPU8QLVfpGM3ymunGM (ED25519)
+# MD5:15:84:8d:05:5f:4f:cd:3b:37:19:3b:19:c5:02:30:6f (ED25519)
+# known_hosts:
+# origin.cursor.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFaMKo6HCtmngBwlSH2ATs8+A6eTr+cCON5RKZX/3/MO
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  l1:
+    name: haskell l1
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Check brooks SSH key
+        env:
+          BROOKS_ORIGIN_SSH_KEY: ${{ secrets.BROOKS_ORIGIN_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${BROOKS_ORIGIN_SSH_KEY}" ]]; then
+            echo "BROOKS_ORIGIN_SSH_KEY is not set."
+            echo "Sir must add a repository secret named BROOKS_ORIGIN_SSH_KEY"
+            echo "containing a private SSH key. Origin accepts an account SSH"
+            echo "public key; generate an ed25519 key unless Origin documents"
+            echo "a post-quantum user-key type. Register the public key with:"
+            echo "  origin ssh-key add ~/.ssh/id_ed25519.pub -t lavoisier-hs-ci"
+            echo "The matching account must be able to read"
+            echo "origin.cursor.com/davidlee18/brooks."
+            echo "Unauthenticated clone of that repository returns an auth error."
+            exit 1
+          fi
+
+      # ubuntu-24.04 runners preinstall GHC 9.14.1 and cabal 3.18.2.0 ahead of
+      # apt on PATH. brooks-hs custom-setup requires Cabal < 3.16, and the
+      # brooks compiler path is ghc-9.4.7. Pin the versions brooks CI uses.
+      - name: Install GHC runtime libraries
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libgmp-dev libffi-dev libncurses-dev
+
+      - name: Install GHC and cabal
+        uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
+        with:
+          ghc-version: '9.4.7'
+          cabal-version: '3.10.3.0'
+          cabal-update: false
+
+      - name: Check GHC and cabal versions
+        run: |
+          set -euo pipefail
+          ghc --version
+          cabal --version
+          test "$(ghc --numeric-version)" = "9.4.7"
+          cabal --version | grep -q 'cabal-install version 3.10.3.0'
+
+      - name: Rust toolchain
+        run: rustup show
+
+      - name: Clone brooks at the pin
+        env:
+          BROOKS_ORIGIN_SSH_KEY: ${{ secrets.BROOKS_ORIGIN_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key_file="${RUNNER_TEMP}/brooks_origin_ssh_key"
+          known_hosts="${RUNNER_TEMP}/origin_known_hosts"
+          # printf is a bash builtin: the key is not echoed and is not passed on argv.
+          printf '%s\n' "${BROOKS_ORIGIN_SSH_KEY}" > "${key_file}"
+          chmod 600 "${key_file}"
+          printf '%s\n' 'origin.cursor.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFaMKo6HCtmngBwlSH2ATs8+A6eTr+cCON5RKZX/3/MO' > "${known_hosts}"
+          chmod 644 "${known_hosts}"
+
+          pin="$(tr -d '[:space:]' < hs/BROOKS_PIN)"
+          workspace_parent="$(dirname "${GITHUB_WORKSPACE}")"
+          clone_dest="${workspace_parent}/brooks"
+          image='debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c'
+
+          docker pull "${image}"
+          docker run --rm \
+            -v "${workspace_parent}:${workspace_parent}" \
+            -v "${RUNNER_TEMP}:${RUNNER_TEMP}" \
+            -w "${GITHUB_WORKSPACE}" \
+            -e "PIN=${pin}" \
+            -e "CLONE_DEST=${clone_dest}" \
+            -e "KEY_FILE=${key_file}" \
+            -e "KNOWN_HOSTS=${known_hosts}" \
+            "${image}" \
+            bash -c '
+              set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends openssh-client git ca-certificates
+              ssh -V
+              ssh -Q kex | grep -qx mlkem768x25519-sha256
+              export GIT_SSH_COMMAND="ssh -i ${KEY_FILE} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${KNOWN_HOSTS} -o KexAlgorithms=mlkem768x25519-sha256"
+              rm -rf "${CLONE_DEST}"
+              git clone git@origin.cursor.com:davidlee18/brooks.git "${CLONE_DEST}"
+              git -C "${CLONE_DEST}" checkout --detach "${PIN}"
+              test "$(git -C "${CLONE_DEST}" rev-parse HEAD)" = "${PIN}"
+            '
+          sudo chown -R "$(id -u):$(id -g)" "${clone_dest}"
+
+      - name: Remove brooks SSH key
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/brooks_origin_ssh_key"
+
+      - name: Build brooks
+        run: |
+          set -euo pipefail
+          cd ../brooks
+          ./scripts/build.sh
+
+      - name: Build and test Haskell L1
+        run: |
+          set -euo pipefail
+          BROOKS_ROOT="$PWD/../brooks" hs/scripts/test.sh

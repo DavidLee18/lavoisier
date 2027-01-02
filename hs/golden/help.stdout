@@ -1,0 +1,294 @@
+Token-efficient CLI coding agent (M4: ask or --agent, xAI or Anthropic)
+
+Usage: lavoisier [OPTIONS] [PROMPT]...
+
+Arguments:
+  [PROMPT]...
+          The prompt / task. Joined with spaces if multiple words; read from stdin if omitted
+
+Options:
+      --agent
+          Run the multi-step agent loop with filesystem + shell tools
+
+      --config <PATH>
+          Path to a TOML config file (defaults for most flags; CLI/env still win). Without it, `./lavoisier.toml` is auto-loaded if present. See `[provider]`/`[agent]`/`[memory]`/ `[gateway]`/`[legion]`/`[log]` sections
+
+      --trace <SESSION>
+          Print the staged trace for this session and exit. Does not run a turn
+
+      --trace-last <TRACE_LAST>
+          How many trace records `--trace` prints. Default 20
+          
+          [default: 20]
+
+      --provider <PROVIDER>
+          Which provider to use (default `xai`; overridable via `[provider]` in the config file)
+
+          Possible values:
+          - xai:           xAI over `/chat/completions` (or native gRPC via `XAI_TRANSPORT=grpc`)
+          - xai-responses: xAI's **Responses API** (`/v1/responses`) — the Agent-Tools transport, and the *only* xAI route to provider-run tools: Live Search on `chat/completions` has been 410 Gone since 2026-01-12. Pair it with `--server-tools web_search,x_search,code_execution`
+          - anthropic:     Anthropic's native Messages API — the only transport with prompt caching
+          - google:        Google Gemini (native Generative Language API). Enables same-model benchmarking vs. agents that run on `gemini-3-flash-preview` (see `bench/README.md`)
+          - claude-cli:    Rides Claude Code `claude -p` (subscription, no caching) — personal/low-volume only (§8)
+          
+          [env: LVZ_PROVIDER=]
+
+      --model <MODEL>
+          Model id. Defaults to a provider-appropriate model when unset
+          
+          [env: LVZ_MODEL=]
+
+      --max-tokens <MAX_TOKENS>
+          Maximum tokens to generate per turn (default 2048; overridable via `[agent] max_tokens`)
+
+      --system <SYSTEM>
+          Optional system prompt (overrides the agent's default in --agent mode)
+
+      --persona <PATH>
+          Path to a persistent persona file (persona, standing instructions, priorities) layered **above** the operational system prompt — the agent keeps it in mind on every turn, and it sits in the cached prefix so it costs almost nothing to carry. Defaults to `./PERSONA.md` if present; `--no-persona` disables auto-loading. Use this to give a long-running gateway (HTTP/Matrix/Slack/cron) a stable identity and rules
+
+      --no-persona
+          Do not auto-load `./PERSONA.md`. (An explicit `--persona <PATH>` still loads.)
+
+      --temperature <TEMPERATURE>
+          Sampling temperature (provider default if unset). Ignored in --agent mode
+
+      --thinking <LEVEL>
+          Thinking effort for the Google provider (`--provider google`): a level keyword (`low`/`high`/`dynamic`, Gemini 3) or a numeric token budget (Gemini 2.5). E.g. `--thinking high` to match the public Dirac refactor suite. Ignored by other providers
+          
+          [env: GOOGLE_THINKING=]
+
+      --thinking-budget <LEVEL>
+          Normalised, cross-provider extended-thinking budget (`--agent` mode): `off`/`low`/`medium`/ `high`. Forces that level every turn, overriding the per-archetype default (mechanical tasks think less) and the ATO tuner. Maps to each provider's economical equivalent; unset ⇒ the per-archetype default applies and ATO may tune it
+          
+          [possible values: off, low, medium, high]
+
+      --budget <BUDGET>
+          Total-task token budget (--agent mode); the run aborts if exceeded
+
+      --summary-model <SUMMARY_MODEL>
+          Route history-compaction summaries to a cheaper model (--agent mode). Defaults to --model
+
+      --compact-after <COMPACT_AFTER>
+          Compact conversation history once it exceeds this many estimated tokens (--agent mode)
+
+      --context-limit <CONTEXT_LIMIT>
+          Soft per-request context-token ceiling (--agent mode); evict oldest tool output to fit
+
+      --max-steps <N>
+          Max agent round-trips before giving up (--agent mode; default 12). Raise for large multi-file refactors that need many explore→edit turns
+
+      --in-loop-verify
+          In-loop verify (--agent mode): stop as soon as --verify-cmd passes after an edit turn, instead of waiting for the model to decide it's done. On by default; inert without --verify-cmd. Disable all convergence levers with --no-converge
+
+      --no-progress-limit <N>
+          No-progress circuit-breaker (--agent mode): nudge after N edit-free turns, hard-stop after 2N. Defaults to N=8 (on); --no-converge disables it
+
+      --budget-awareness
+          Budget awareness (--agent mode): tell the model its turn/token budget each turn so it can wrap up before the ceiling. On by default; --no-converge disables it
+
+      --no-converge
+          Turn OFF the default convergence levers (--in-loop-verify / --no-progress-limit 8 / --budget-awareness). They only lower cost by making the agent loop self-terminate; this restores the raw "run until the model stops or hits --max-steps" behaviour for A/B baselines
+
+      --require-edit
+          **Accuracy lever, opt-in** (--agent mode): no-edit completion guard — don't let an edit task finish having changed no files (nudge it to act, bounded). Trades efficiency for completion, so it is OFF by default
+
+      --truncation-retry
+          Re-ask a round that ends incomplete or at `max_tokens` with no tool call, doubling the output budget, at most twice and never above 16384. On by default: grok-4.x counts reasoning tokens inside `max_output_tokens`, so a 2048 cap can end before the tool call. `response.incomplete` can also be `max_time_limit` or `max_prompt_tokens`. Spent retries tell the room the reply was cut off. `[agent] truncation_retry = false` or `--no-truncation-retry` turns it off
+
+      --no-truncation-retry
+          Do not re-ask a truncated round. Overrides `[agent] truncation_retry`
+
+      --required-tool-retry
+          When a `tool_choice=required` round ends incomplete or at `max_tokens` with no tool call, drop that prose and re-ask once for exactly one tool call. On by default, together with truncation retry (that re-ask also doubles the budget). On the xAI Responses stream this also cancels the body at the first `message` item if no function call has been seen yet (reasoning does not cancel). `[agent] required_tool_retry = false` or `--no-required-tool-retry` turns it off
+
+      --no-required-tool-retry
+          Do not re-ask a required round that produced no tool call
+
+      --verify-and-fix
+          **Accuracy lever, opt-in** (--agent mode): verify-and-fix — when finishing, if --verify-cmd fails, feed the failure back and keep fixing (bounded) instead of shipping an incomplete change. Needs --verify-cmd; trades efficiency for completeness, so it is OFF by default
+
+      --cheap-model <MODEL>
+          Cheap model to run the first turns on, escalating to --model after --escalate-after round-trips (--agent/--serve; §8 cost reduction, e.g. claude-haiku-4-5 → claude-sonnet-4-6)
+
+      --escalate-after <N>
+          Round-trips on --cheap-model before escalating to --model (default 2)
+
+      --advisor-model <MODEL>
+          Smarter, more expensive advisor model that drafts a plan before the loop; the cheaper --model executor then carries it out (--agent/--serve; §8 advisor+executor split). The expensive model is paid for once, e.g. an Opus advisor planning for a Sonnet executor
+
+      --legion-debater <PROVIDER:MODEL>
+          A **legion** council debater, `provider:model` (repeatable). Pass two or more: the models draft, critique each other, and a judge synthesises one agreed plan that seeds the agent before it acts (--agent/--serve). Supersedes --advisor-model. Each named provider needs its API key in the env. E.g. `--legion-debater anthropic:claude-opus-4-8 --legion-debater xai:grok-4`
+
+      --legion-judge <PROVIDER:MODEL>
+          The legion judge, `provider:model`. Defaults to the first --legion-debater
+
+      --fallback <PROVIDER:MODEL>
+          A **fallback model**, `provider:model` (repeatable, ordered). If the primary model is unresponsive or errors *before streaming any output* for a round-trip (a connect timeout, an open error, or a stall/error before the first token), the agent transparently retries on the next fallback — so a slow or down provider doesn't hang the turn. Cross-provider is first-class; each named provider needs its API key in the env. Once a model fails it is skipped for the rest of the turn. E.g. `--fallback anthropic:claude-sonnet-4-6 --fallback google:gemini-3-flash-preview`
+
+      --fallback-cooldown <SECONDS>
+          Seconds a failed fallback-chain model stays demoted before it's re-probed (circuit breaker; default 60). A model that is unresponsive/errors is skipped from the start of subsequent turns for this long, so a persistently-down provider isn't re-tried every turn; after the cooldown it's tried again. `0` ⇒ re-probe every turn (demotion lasts only the current turn)
+          
+          [env: LVZ_FALLBACK_COOLDOWN=]
+
+      --legion-rounds <N>
+          Critique rounds the legion runs after the initial draft (default 1; 0 = draft then judge)
+          
+          [env: LVZ_LEGION_ROUNDS=]
+
+      --mcp-server <LABEL:TARGET>
+          Connect to an external **MCP** (Model Context Protocol) server and expose its tools as Lavoisier tools (repeatable). Each spec is `label: target`, where `target` is either a command to spawn (stdio transport) or an `http(s)://` URL. The tools are namespaced `<label>_<tool>` so they never shadow built-ins, and every frontend (CLI, gateways) gets them. E.g. `--mcp-server 'fs: npx -y @modelcontextprotocol/server-filesystem .'`. Also `[mcp] servers`
+
+      --server-tools <NAMES>
+          Provider-run (server-side) tools to offer, comma-separated and repeatable: `web_search`, `web_fetch`, `code_execution`, `x_search`, `collections_search`, `url_context`. The *provider* runs these and returns results inline, so they cost no tool-loop round-trip — but they bill extra and each is provider-specific, so none are on by default. Names only: every parameterised tool takes its defaults here; the config file's `[[provider.server_tools]]` is where domain/handle/date filters go. Asking for a tool the chosen provider does not support fails the turn rather than being ignored. E.g. `--server-tools web_search,code_execution`
+          
+          [possible values: web_search, web_fetch, code_execution, x_search, collections_search, url_context]
+
+      --require-e2ee
+          Refuse to start the Matrix gateway if E2EE cannot be initialised, instead of silently continuing in plaintext. Use in a deployment whose rooms are all encrypted: without it a bad `MATRIX_CRYPTO_STORE_KEY`, a crypto store at the wrong path, or a corrupt database leaves the bot running and apparently healthy while unable to read or write anything. Also `[gateway] matrix_require_e2ee`
+          
+          [env: LVZ_REQUIRE_E2EE=]
+
+      --lang <LOCALE>
+          Locale for the legion council's progress notices (POSIX form, e.g. `ko_KR.UTF-8`). Only `KO_KR` selects Korean; anything else — including unset — keeps them English. Falls back to the `LANG` env var
+          
+          [env: LANG=en_US.UTF-8]
+
+      --serve <ADDR>
+          Serve the agent as an HTTP/WebSocket gateway on this `host:port` (e.g. `127.0.0.1:8080`) instead of running a one-shot turn. Implies the agent tool loop. No prompt is required
+          
+          [env: LVZ_SERVE_ADDR=]
+
+      --api-key <KEY>
+          Require this API key on the gateway's protected routes (--serve; repeatable). Sent by clients as `Authorization: Bearer <key>`. If unset, the gateway is open. The `LVZ_API_KEYS` env var accepts a comma-separated list (for Secrets Manager injection)
+          
+          [env: LVZ_API_KEYS=]
+
+      --rate-limit <N>
+          Per-principal request quota for the gateway (--serve): max requests per 60s window
+          
+          [env: LVZ_RATE_LIMIT=]
+
+      --serve-matrix
+          Serve as a Matrix gateway (one room per session) instead of a one-shot turn. Reads `MATRIX_HOMESERVER` plus either `MATRIX_ACCESS_TOKEN` or (`MATRIX_USER` + `MATRIX_PASSWORD`). Optional: `MATRIX_DEVICE_ID`, `MATRIX_STATE_DIR` (stable identity + E2EE crypto store across restarts), `MATRIX_CRYPTO_STORE_KEY`, `MATRIX_ALLOWED_USERS`. Lattice Port also reads `MATRIX_HTTP_HOST`, `MATRIX_SERVER_NAME`, `MATRIX_REGISTER`, and `MATRIX_REGISTRATION_TOKEN` (see `docs/PHASE4-PORT.md`)
+
+      --matrix-probe
+          Lattice gate G4: log in, send one message, `/sync` until that event is read back, print the event id, and exit. Does not start the agent. Optional body: `MATRIX_PROBE_BODY`. `MATRIX_PROBE_ROOM` is optional. When it is unset, or the send is refused with `M_FORBIDDEN` / `not in room`, the probe creates a room and sends there. The created room id is printed on stderr. `createRoom` is not idempotent
+
+      --matrix-no-auto-join
+          Don't auto-accept Matrix room invites (the gateway joins invited rooms by default). Can also be set via `[gateway] matrix_auto_join = false`
+
+      --matrix-media-dir <DIR>
+          Directory to download inbound Matrix media (images/files) into. Setting it **enables** media ingest: an engaged image/file message is fetched here and its local path handed to the agent so a tool can act on it. Unset ⇒ media messages are ignored. Env `MATRIX_MEDIA_DIR` or `[gateway] matrix_media_dir` also set it
+          
+          [env: MATRIX_MEDIA_DIR=]
+
+      --serve-slack
+          Serve as a Slack gateway (Socket Mode; one session per channel/thread) instead of a one-shot turn. Reads `SLACK_APP_TOKEN` (`xapp-…`) and `SLACK_BOT_TOKEN` (`xoxb-…`); optional `SLACK_ALLOWED_USERS` (comma-separated user ids). Runs alongside `--serve`/`--serve-matrix`
+
+      --serve-a2a <ADDR>
+          Serve as an **A2A (Agent-to-Agent) server** on this `host:port` — an Agent Card at `/.well-known/agent-card.json` plus a JSON-RPC endpoint (`message/send`, `message/stream`, `tasks/get`) so other agents can delegate tasks to Lavoisier. Reuses `--api-key` for auth. Runs alongside the other gateways. Also `[gateway] serve_a2a`
+          
+          [env: LVZ_SERVE_A2A=]
+
+      --acp
+          Run as a **Zed Agent Client Protocol (ACP) agent** over **stdio** (JSON-RPC 2.0), so an ACP-capable editor (Zed, or Neovim via a bridge) can launch Lavoisier as a subprocess and drive the full tool loop from its agent panel. This takes over stdin/stdout (no bind address). Configure your editor to run `lav --acp`. Also `[gateway] acp`. (For agent-to-agent interop, use `--serve-a2a`.)
+
+      --tui
+          Launch the interactive **inline terminal UI** — a scrollback-native REPL that drives the agent with streaming output, tool-call cards, and Claude-Code-style tool-approval prompts. Takes over the terminal (logs are redirected to `$LVZ_LOG_FILE` or suppressed so they don't corrupt the display). Intended standalone. Also `[gateway] tui`
+
+      --tui-auto-approve
+          With `--tui`, skip the tool-approval prompts and run every tool unattended (the default is Claude-Code-style: read-only tools run, mutating tools and shells ask first). Also `[gateway] tui_auto_approve`
+
+      --cron <SPEC>
+          Schedule a recurring agent turn (in-process cron, UTC). The first **five** whitespace tokens are a standard cron schedule (`min hour dom month dow`); the rest is the prompt. Repeatable; each gets its own session (`cron-<n>`). Runs alongside `--serve`/`--serve-matrix` or standalone. Example: `--cron "*/30 9-17 * * 1-5 summarise new CI failures"`
+
+      --cron-file <PATH>
+          Schedule recurring turns from a JSON file: an array of `{"schedule","session"?,"prompt","retry_max"?,"retry_wait"?}` objects (UTC cron). Merged with any `--cron` flags. Per-job `retry_max`/`retry_wait` override the global defaults below
+
+      --cron-retry-max <N>
+          Default max retries after a *failed* cron fire (a rejected submit or a mid-turn stream error) before giving up and waiting for the next scheduled slot. `0` (default) ⇒ no retry. A per-job `retry_max` in `--cron-file` overrides this. Also `[gateway] cron_retry_max`
+          
+          [env: LVZ_CRON_RETRY_MAX=]
+
+      --cron-retry-wait <SECS>
+          Seconds to wait between cron retries (fixed delay). A per-job `retry_wait` in `--cron-file` overrides this. Also settable via `[gateway] cron_retry_wait`
+          
+          [env: LVZ_CRON_RETRY_WAIT=]
+
+      --schedule-file <PATH>
+          Run scheduled jobs **inside the Matrix gateway** from a JSON file: an array of `{"id","schedule","room"?,"session"?,"tool"+"args"|"prompt","summarize"?,"silent"?,"retry_max"?,"retry_wait"?}` objects (UTC cron). A `tool` job invokes that tool directly — it runs unconditionally, with no model round-trip; a `prompt` job fires an agent turn. Every fire is reported to the room unless the job sets `"silent": true` (tool jobs only: logs, no Matrix post, no model). `schedule_list`/`schedule_status`/`schedule_run` let chat query and re-run jobs. Requires `--serve-matrix`. Also `[gateway] schedule_file`
+
+      --schedule-room <ROOM>
+          Default Matrix room for schedule reports, for jobs that set no `room` of their own. Falls back to the home room (`MATRIX_HOME_ROOM`). Also `[gateway] schedule_room`
+          
+          [env: LVZ_SCHEDULE_ROOM=]
+
+      --schedule-retry-max <N>
+          Default max retries after a *failed* scheduled fire before giving up and waiting for the next slot. `0` (default) ⇒ no retry. A per-job `retry_max` overrides this. Also `[gateway] schedule_retry_max`
+          
+          [env: LVZ_SCHEDULE_RETRY_MAX=]
+
+      --schedule-retry-wait <SECS>
+          Seconds to wait between scheduled-job retries (fixed delay). A per-job `retry_wait` overrides this. Also settable via `[gateway] schedule_retry_wait`
+          
+          [env: LVZ_SCHEDULE_RETRY_WAIT=]
+
+      --schedule-pending-timeout <SECS>
+          Fallback polling budget (seconds) for a schedule tool that accepts long-running work and reports completion via a poll tool, but gives no estimate of its own. The scheduler gives up and reports a TIMEOUT at twice this, rather than holding the job's slot indefinitely. A tool's own `estimated_seconds` wins over it. Also `[gateway] schedule_pending_timeout`
+          
+          [env: LVZ_SCHEDULE_PENDING_TIMEOUT=]
+
+      --serve-jobs
+          Serve `POST /v1/jobs/{id}` on the `--serve` HTTP gateway: run **one attempt** of a `--schedule-file` job per call, for an external clock that owns the timer, the lease and the retry chain (phase5-endpoint, S1). lav runs no schedule timer in this mode and `schedule_run` is not registered. Requires `--serve` and `--schedule-file`; refused with `--serve-matrix` (two clocks would double-fire). Also `[gateway] serve_jobs`
+          
+          [env: LVZ_SERVE_JOBS=]
+
+      --jobs-timeout <SECS>
+          Hard cap, in seconds, on one `POST /v1/jobs/{id}` attempt (pending polls and the `summarize` turn included); hitting it is a failed attempt. Default 1800. Also `[gateway] jobs_timeout`
+          
+          [env: LVZ_JOBS_TIMEOUT=]
+
+      --tune
+          Enable adaptive token optimisation (ATO, experimental): an online tuner that learns per-archetype knob settings from realised outcomes (most useful in a long-running `--serve` process). Pair with `--verify-cmd` for a real quality-gated success signal, and `--tune-state` to persist what it learns across restarts (§6.6, `ATO.md`)
+
+      --tune-bayes
+          Use the experimental **Bayesian** (Thompson-sampling) ATO tuner instead of the ε-greedy hill-climb (`ATO.md` §10). Each knob vector carries a Beta posterior over success and a Gaussian over cost; selection *samples* and picks the cheapest feasible draw, so posterior uncertainty drives exploration with no explicit ε. Implies `--tune`; takes precedence over it. Persists with `--tune-state` just like `--tune`
+
+      --verify-cmd <CMD>
+          Shell command run after each task to gate ATO success (the real §6.6 signal): exit 0 ⇒ the change is good, non-zero ⇒ failed. Runs in the working dir, e.g. `cargo test --quiet`. Without it, success falls back to the coarse "completed without error" flag
+
+      --tune-state <PATH>
+          Persist the `--tune`/`--tune-bayes` learner's profiles to this JSON file: loaded at start (missing ⇒ cold), saved after each completed turn. Lets ATO keep what it learned across restarts
+
+      --tune-decay <F>
+          Per-observation decay in (0,1] for the `--tune` learner (non-stationarity): <1.0 makes recent outcomes weigh more so a stale optimum fades after a model/codebase shift. Default 1.0 (no decay). Keep it above 1−1/min_trials (≈0.67) so candidates can still become trusted
+
+      --radius-counterfactual
+          Enable the experimental, **unsound** skeleton-radius counterfactual (`ATO.md` §6): after each task, estimate what smaller --tune skeleton radii would have cost and credit them with the realised success bit (optimistically — it can't prove less context wouldn't have failed). Off by default; only meaningful with `--tune`. The truncate counterfactual (exact, sound) is always on and needs no flag
+
+      --radius-risk <RADIUS_RISK>
+          Radius-counterfactual **re-exploration risk** in `[0,1]` (`ATO.md` §10; default 0.5). Models the model's altered reasoning on a thinner skeleton: a smaller radius is credited with less of its raw input saving (a fraction is assumed clawed back re-acquiring stripped context), and a radius that strips most of the context isn't credited with success at all. `0` restores the old pure-saving estimate. Only used with `--radius-counterfactual`
+
+      --telemetry
+          Print a per-task telemetry line to stderr after an `--agent` run (tokens, cache-hit rate, round-trips, success, latency, chosen knobs) — the one-shot equivalent of the gateway's `/metrics` (§6.4)
+
+      --log-level <FILTER>
+          Filter for the structured `tracing` logs written to **stderr**. Accepts `RUST_LOG`-style directives, so it takes either a bare level (`info`, `debug`) or per-target rules (`lvz_gw_matrix=debug,warn`). Unset ⇒ our own crates log at `info` and everything else at `warn`, which keeps the operator output printing as it always has without dragging in dependency chatter (tonic/hyper emit through the same facade). Use this to go quieter (`--log-level warn`), louder (`debug`), or to target one subsystem. A malformed filter is reported and the default is used. Also settable via `[log] level`
+          
+          [env: LVZ_LOG_LEVEL=]
+
+      --classify-with-model
+          Classify the task archetype with a model call instead of the free keyword heuristic (§6.3). Costs one extra tool-less round-trip (routed to --summary-model when set); falls back to the heuristic on failure. Mainly useful paired with `--tune`
+
+      --repo-skeleton <TOKENS>
+          Inject a cache-aware repo-skeleton prefix (§6.1) bounded to this many estimated tokens (--agent/--serve): a tree-sitter outline of every source file in the working dir, built once and placed in the cached prompt prefix so the model sees whole-repo structure without per-task reads. Most valuable on a caching provider (Anthropic) and a long-running `--serve`; on a non-caching provider it still adds the skeleton but without amortisation
+
+      --no-batch-edit
+          Disable the `batch_edit` fan-out tool (--agent/--serve). By default the model is offered `batch_edit` whenever the provider has a discounted batch API (Anthropic / Google), letting it run a set of INDEPENDENT, mechanical per-file edits as one async batch (~50% token cost) instead of editing them one-by-one — Lavoisier is cost-first, so this is on by default. It trades latency for cost; pass `--no-batch-edit` to keep every edit in the interactive loop. (No effect on xAI / claude-cli, which have no batch API.)
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version

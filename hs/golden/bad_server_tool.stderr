@@ -1,0 +1,6 @@
+error: invalid value 'web_serach' for '--server-tools <NAMES>'
+  [possible values: web_search, web_fetch, code_execution, x_search, collections_search, url_context]
+
+  tip: a similar value exists: 'web_search'
+
+For more information, try '--help'.

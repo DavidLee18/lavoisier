@@ -1,0 +1,4 @@
+error: invalid value 'nope' for '--thinking-budget <LEVEL>'
+  [possible values: off, low, medium, high]
+
+For more information, try '--help'.
