@@ -1,0 +1,7 @@
+error: unexpected argument '--not-a-flag' found
+
+  tip: to pass '--not-a-flag' as a value, use '-- --not-a-flag'
+
+Usage: lavoisier [OPTIONS] [PROMPT]...
+
+For more information, try '--help'.

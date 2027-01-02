@@ -1,0 +1,1 @@
+lavoisier: error: reading config /tmp/does-not-exist-lavoisier.toml: No such file or directory (os error 2)

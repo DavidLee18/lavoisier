@@ -1,0 +1,3 @@
+error: a value is required for '--model <MODEL>' but none was supplied
+
+For more information, try '--help'.

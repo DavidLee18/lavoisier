@@ -14,3 +14,7 @@ bench/*.out
 
 # Unrelated project directory that lives alongside this repo (never track it)
 /42_webserv/
+
+# Haskell L1 build products (bytecode). Sources stay tracked.
+/hs/dist/
+

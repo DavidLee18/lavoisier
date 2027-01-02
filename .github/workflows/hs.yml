@@ -1,0 +1,66 @@
+name: hs
+
+# Haskell L1 port. Does not replace ci.yml. Third-party actions are pinned
+# to a full commit SHA, matching ci.yml. brooks is private on Origin:
+# an unauthenticated clone fails, so this job needs the repository secret
+# BROOKS_ORIGIN_TOKEN (read access to davidlee18/brooks). No other secrets.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  l1:
+    name: haskell l1
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Check brooks credential
+        env:
+          BROOKS_ORIGIN_TOKEN: ${{ secrets.BROOKS_ORIGIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${BROOKS_ORIGIN_TOKEN}" ]]; then
+            echo "BROOKS_ORIGIN_TOKEN is not set."
+            echo "Sir must add a repository secret named BROOKS_ORIGIN_TOKEN"
+            echo "with read access to origin.cursor.com/davidlee18/brooks."
+            echo "Unauthenticated clone of that repository returns an auth error."
+            exit 1
+          fi
+
+      - name: Install GHC and cabal
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ghc cabal-install
+          ghc --version
+          cabal --version
+
+      - name: Rust toolchain
+        run: rustup show
+
+      - name: Clone brooks at the pin
+        env:
+          BROOKS_ORIGIN_TOKEN: ${{ secrets.BROOKS_ORIGIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          pin="$(tr -d '[:space:]' < hs/BROOKS_PIN)"
+          git clone "https://x-access-token:${BROOKS_ORIGIN_TOKEN}@origin.cursor.com/davidlee18/brooks.git" ../brooks
+          git -C ../brooks checkout --detach "$pin"
+          test "$(git -C ../brooks rev-parse HEAD)" = "$pin"
+
+      - name: Build brooks
+        run: |
+          set -euo pipefail
+          cd ../brooks
+          ./scripts/build.sh
+
+      - name: Build and test Haskell L1
+        run: |
+          set -euo pipefail
+          BROOKS_ROOT="$PWD/../brooks" hs/scripts/test.sh
