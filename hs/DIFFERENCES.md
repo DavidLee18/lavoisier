@@ -85,4 +85,5 @@ the current Rust binary.
 3. `System.Directory` is not loadable; the module is `Directory`.
 4. Config and JSON error text does not match the Rust crates.
 5. Unauthenticated `git clone` of `origin.cursor.com/davidlee18/brooks`
-   fails. GitHub Actions cannot fetch the pin without a credential.
+   fails. GitHub Actions fetches the pin over SSH with the repository
+   secret `BROOKS_ORIGIN_SSH_KEY`.
